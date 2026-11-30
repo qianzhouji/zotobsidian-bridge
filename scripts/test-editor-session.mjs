@@ -7,6 +7,11 @@ import {
 } from "../src/services/editor-session.ts";
 import { observeWindowClose } from "../src/adapters/window-close-lifecycle.ts";
 import { setEditorInputEnabled } from "../src/adapters/editor-input-state.ts";
+import { createMarkdownWithHiddenMetadata } from "../src/core/markdown.ts";
+import {
+  readSourceMarkdown,
+  readUserNoteContent,
+} from "../src/core/note-content.ts";
 
 // Status publications must not reset Gecko's caret or interrupt IME composition.
 {
@@ -109,6 +114,55 @@ function makeAdapter({
       },
     },
   };
+}
+
+// Real Markdown appended in Obsidian must appear both on reopen and by polling.
+{
+  const card = createMarkdownWithHiddenMetadata(
+    { paper_title: "External edit fixture" },
+    { type: "zotero-annotation", bridge_card_id: "external-body-fixture" },
+    "## My notes\n\n<!-- zotero-obsidian-bridge:source:start -->\nExcerpt\n<!-- zotero-obsidian-bridge:source:end -->\n",
+  );
+  let disk = card;
+  const fixture = makeAdapter({
+    readDisk: async () => ({
+      content: readUserNoteContent(disk),
+      source: readSourceMarkdown(disk),
+    }),
+  });
+  const session = acquireEditorSession(
+    makeIdentity("external-body-fixture"),
+    fixture.adapter,
+  );
+  await session.initialize();
+  const view = session.attachView(() => {});
+  assert.equal(session.snapshot().content.markdown, "");
+  const external = "## Obsidian note\n\n中文 with $x^2$ and [[Bayes]].\n";
+  disk = `${card}\n${external}`;
+  await session.poll();
+  assert.equal(session.snapshot().content.markdown, external);
+  assert.equal(session.snapshot().status, "saved");
+  assert.equal(
+    fixture.state.saveCalls.length,
+    0,
+    "reading external text does not enqueue a write",
+  );
+  const reopened = acquireEditorSession(
+    makeIdentity("external-body-reopened"),
+    fixture.adapter,
+  );
+  await reopened.initialize();
+  assert.equal(reopened.snapshot().content.markdown, external);
+  session.edit({ title: "", markdown: "Local edit" });
+  disk += "Another external paragraph.\n";
+  await session.poll();
+  assert.equal(session.snapshot().status, "conflict");
+  assert.equal(
+    session.snapshot().conflict.disk.markdown,
+    external + "Another external paragraph.\n",
+  );
+  assert.equal(session.snapshot().content.markdown, "Local edit");
+  view.detach();
 }
 
 // A draft write finishing during composition must publish the owner's latest text.

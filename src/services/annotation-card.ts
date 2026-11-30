@@ -43,7 +43,8 @@ import { showPendingCompanionRequest } from "./companion-pending-window.ts";
 import {
   annotationCardPath,
   migrateLegacyAnnotationCardPath,
-  relativePaperDirectory,
+  resolvePaperLocation,
+  type PaperLocation,
 } from "./annotation-card-path.ts";
 
 type AnnotationPayload = Partial<_ZoteroTypes.Annotations.AnnotationJson> & {
@@ -62,6 +63,7 @@ interface BatchCardIndexContext {
   discoveredSources: Map<string, string[]>;
   pendingChanges: number;
   dirty: boolean;
+  paperLocations?: Map<string, PaperLocation>;
 }
 
 async function writeBatchCardIndex(
@@ -423,7 +425,7 @@ function buildCardMarkdown(
       zotero_uri: annotation.zoteroURI,
       note_title: null,
     },
-    `## My notes\n\n${sourceBlock}`,
+    `${sourceBlock}\n## My notes\n\n`,
   );
 }
 
@@ -639,10 +641,33 @@ async function createOrOpenCard(
   }
 
   await ensureVaultDirectory(vaultPath, outputFolder);
-  const paperDirectory = relativePaperDirectory(outputFolder, paper);
+  const paperID = `${libraryIdentityKey(paper.identity)}/paper/${paper.key}`;
+  const paperLocations = batchContext
+    ? (batchContext.paperLocations ??= new Map())
+    : null;
+  const cachedLocation = paperLocations?.get(paperID);
+  const location =
+    cachedLocation &&
+    (await readVaultFile(vaultPath, cachedLocation.paperPath)) !== null
+      ? cachedLocation
+      : await resolvePaperLocation(vaultPath, outputFolder, paper);
+  paperLocations?.set(paperID, location);
+  const paperDirectory = location.directory;
   await ensureVaultDirectory(vaultPath, `${paperDirectory}/Annotations`);
-  const paperRelativePath = `${paperDirectory}/Paper.md`;
+  const paperRelativePath = location.paperPath;
   const existingPaper = await readVaultFile(vaultPath, paperRelativePath);
+  if (
+    existingPaper !== null &&
+    (readFrontmatterValue(existingPaper, "type") !== "zotero-paper" ||
+      readFrontmatterValue(existingPaper, "zotero_library") !==
+        libraryIdentityKey(paper.identity) ||
+      readFrontmatterValue(existingPaper, "zotero_item_key") !== paper.key ||
+      (readFrontmatterValue(existingPaper, "bridge_paper_id") !== undefined &&
+        readFrontmatterValue(existingPaper, "bridge_paper_id") !== paperID))
+  )
+    throw new Error(
+      "The destination paper identity changed; no annotation was added.",
+    );
   if (existingPaper === null) {
     try {
       await createExclusiveVaultFile(
@@ -664,6 +689,7 @@ async function createOrOpenCard(
     sourceAnnotation,
     undefined,
     sourceID,
+    paperDirectory,
   );
   const card: CardRecord = {
     id: cardID,

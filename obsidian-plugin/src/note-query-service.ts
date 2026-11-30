@@ -25,6 +25,7 @@ import {
   acquireQueueOwnership,
   type QueueOwnership,
 } from "./queue-ownership.ts";
+import { LITERATURE_MIGRATION_LOCK_FILE } from "../../src/core/literature-migration-lease.ts";
 
 export interface NoteQueryHost {
   vaultRoot: string;
@@ -212,6 +213,24 @@ export class NoteQueryService {
     this.index.delete(filePath);
     this.metadata.delete(filePath);
     this.indexGeneration++;
+  }
+  removeTree(folderPath: string): void {
+    const prefix = `${folderPath.replace(/\/$/, "")}/`;
+    let changed = false;
+    for (const filePath of this.index.keys()) {
+      if (filePath === folderPath || filePath.startsWith(prefix)) {
+        this.index.delete(filePath);
+        this.metadata.delete(filePath);
+        changed = true;
+      }
+    }
+    for (const filePath of this.metadata.keys()) {
+      if (filePath === folderPath || filePath.startsWith(prefix)) {
+        this.metadata.delete(filePath);
+        changed = true;
+      }
+    }
+    if (changed) this.indexGeneration++;
   }
   capabilities(now = Date.now()): NoteQueryCapabilities {
     return {
@@ -491,6 +510,16 @@ export class NoteQueryService {
   }
   async pump(): Promise<void> {
     if (this.stopped || this.processing || !this.settings.enabled) return;
+    const migrationLock = path.join(
+      path.dirname(this.root),
+      LITERATURE_MIGRATION_LOCK_FILE,
+    );
+    try {
+      await fs.lstat(migrationLock);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+    }
     this.processing = true;
     try {
       const directory = await safePath(this.root, "requests");

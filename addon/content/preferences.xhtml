@@ -300,9 +300,43 @@
   </hbox>
   <html:pre id="zotero-prefpane-__addonRef__-syncStatus"></html:pre>
   <html:div id="zotero-prefpane-__addonRef__-syncTaskActions"></html:div>
+  <html:button
+    type="button"
+    id="zotero-prefpane-__addonRef__-collectionsRefresh"
+    data-l10n-id="pref-collections-refresh"
+  ></html:button>
+  <html:pre id="zotero-prefpane-__addonRef__-collectionsStatus"></html:pre>
+</groupbox>
+<groupbox xmlns:html="http://www.w3.org/1999/xhtml">
+  <caption data-l10n-id="pref-collections-scope-title"></caption>
+  <html:p data-l10n-id="pref-collections-scope-description"></html:p>
+  <hbox>
+    <html:input
+      type="checkbox"
+      id="zotero-prefpane-__addonRef__-collectionsScopeSelectedOnly"
+    ></html:input>
+    <html:label
+      for="zotero-prefpane-__addonRef__-collectionsScopeSelectedOnly"
+      data-l10n-id="pref-collections-scope-selected-only"
+    ></html:label>
+  </hbox>
+  <hbox>
+    <html:select
+      id="zotero-prefpane-__addonRef__-collectionsScopeLibraries"
+      multiple="multiple"
+      size="6"
+    ></html:select>
+  </hbox>
+  <html:button
+    type="button"
+    id="zotero-prefpane-__addonRef__-collectionsScopeSave"
+    data-l10n-id="pref-collections-scope-save"
+  ></html:button>
+  <html:pre id="zotero-prefpane-__addonRef__-collectionsScopeStatus"></html:pre>
 </groupbox>
 <vbox xmlns:html="http://www.w3.org/1999/xhtml">
   <html:label
+    id="zotero-prefpane-__addonRef__-ready"
     data-l10n-id="pref-help"
     data-l10n-args='{"time": "__buildTime__","name": "__addonName__","version":"__buildVersion__"}'
   ></html:label>

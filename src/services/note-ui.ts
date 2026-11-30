@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronLeft,
   Layers2,
+  BringToFront,
   MoveDiagonal2,
   type IconNode,
 } from "lucide";
@@ -57,6 +58,7 @@ export function noteLabels(doc: Document) {
         pending: "待建卡：使用明确笔记路径",
         dynamic: "动态内容未执行",
         collapse: "收起关联知识卡",
+        bringToFront: "将关联知识卡置于最前",
         cardLimit: "已达到关联知识卡数量上限",
         resize: "调整知识卡大小",
         showStatus: "显示卡片状态",
@@ -90,6 +92,7 @@ export function noteLabels(doc: Document) {
         pending: "Pending card: explicit note paths",
         dynamic: "Dynamic content not executed",
         collapse: "Collapse linked knowledge cards",
+        bringToFront: "Bring linked knowledge cards to front",
         cardLimit: "Linked-card limit reached",
         resize: "Resize knowledge card",
         showStatus: "Show card status",
@@ -107,6 +110,7 @@ export function noteIconButton(
     | "more"
     | "back"
     | "collapse"
+    | "bringToFront"
     | "resize"
     | "status",
   label: string,
@@ -122,6 +126,7 @@ export function noteIconButton(
     more: ChevronDown,
     back: ChevronLeft,
     collapse: Layers2,
+    bringToFront: BringToFront,
     resize: MoveDiagonal2,
     status: ChevronUp,
   };

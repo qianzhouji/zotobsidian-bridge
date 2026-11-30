@@ -5,6 +5,7 @@ import {
   App,
   FileSystemAdapter,
   MarkdownView,
+  Modal,
   Notice,
   Plugin,
   PluginSettingTab,
@@ -45,7 +46,36 @@ import {
 } from "./queue-ownership.ts";
 import { isRetryableFileError, retryDelayMs } from "./retry-policy.ts";
 import { NoteQueryService } from "./note-query-service.ts";
+import { GraphVisibilityController } from "./graph-visibility.ts";
 import { validateNoteQueryPath } from "../../src/core/note-query-protocol.ts";
+import { processCollectionQueue } from "./collection-queue.ts";
+import { publishCollectionPagePath } from "./collection-path-registry.ts";
+import { collectionPageIdentity } from "../../src/core/collection-path-registry.ts";
+import {
+  auditLiteratureMigrationFiles,
+  previewLiteratureMigration,
+  sameLiteratureMigrationSnapshot,
+  type LiteratureMigrationPreview,
+} from "./literature-migration.ts";
+import {
+  activeLiteratureMigration,
+  activeMigrationWriterCount,
+  createLiteratureMigration,
+  resumeLiteratureMigration,
+  rollbackLiteratureMigration,
+} from "./literature-migration-transaction.ts";
+import {
+  LITERATURE_LAYOUT_FILE,
+  readLiteratureLayoutMarker,
+  assertLiteratureWritePath,
+} from "../../src/core/literature-layout.ts";
+import {
+  COLLECTION_INDEX_FILENAME,
+  COLLECTION_STORAGE_DIRECTORY,
+  LEGACY_COLLECTION_INDEX_FILENAME,
+  LEGACY_COLLECTION_STORAGE_DIRECTORY,
+  PAPER_STORAGE_DIRECTORY,
+} from "../../src/core/layout-paths.ts";
 
 interface BridgeSettings {
   queueDirectory: string;
@@ -53,6 +83,9 @@ interface BridgeSettings {
   vaultId: string;
   notePreviewEnabled: boolean;
   noteReadFolders: string[];
+  hideZoteroNotesInGraph: boolean;
+  collectionNavigationEnabled: boolean;
+  migrationTransactionId: string;
 }
 
 const DEFAULT_SETTINGS: BridgeSettings = {
@@ -61,6 +94,9 @@ const DEFAULT_SETTINGS: BridgeSettings = {
   vaultId: "",
   notePreviewEnabled: false,
   noteReadFolders: [],
+  hideZoteroNotesInGraph: true,
+  collectionNavigationEnabled: false,
+  migrationTransactionId: "",
 };
 const pollIntervalMs = 200;
 
@@ -131,9 +167,19 @@ function isInsideActiveEditor(app: App, pathValue: string): boolean {
   });
 }
 
+function isSameOrInsidePath(candidate: string, root: string): boolean {
+  const normalizedCandidate = candidate.replace(/\\/g, "/");
+  const normalizedRoot = root.replace(/\\/g, "/").replace(/\/$/, "");
+  return (
+    normalizedCandidate === normalizedRoot ||
+    normalizedCandidate.startsWith(`${normalizedRoot}/`)
+  );
+}
+
 export default class ZoteroObsidianBridgePlugin extends Plugin {
   settings: BridgeSettings = DEFAULT_SETTINGS;
   private processing = false;
+  private layoutTransition = false;
   private unloading = false;
   private status: HTMLElement | null = null;
   private queueOwnership: QueueOwnership | null = null;
@@ -143,11 +189,14 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
     { attempts: number; nextAttemptAt: number }
   >();
   private heartbeatWriting = false;
+  private collectionPathMoveTail: Promise<void> = Promise.resolve();
   private noteQueries?: NoteQueryService;
+  private graphVisibility?: GraphVisibilityController;
   private noteQueryConfiguration: Promise<void> = Promise.resolve();
 
   async onload(): Promise<void> {
     this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
+    this.graphVisibility = new GraphVisibilityController(this.app);
     if (!this.settings.vaultId) {
       this.settings.vaultId = crypto.randomUUID();
       await this.saveData(this.settings);
@@ -179,7 +228,16 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
       window.setInterval(() => void this.processQueue(), pollIntervalMs),
     );
     void this.processQueue();
-    this.app.workspace.onLayoutReady(() => void this.configureNoteQueries());
+    this.app.workspace.onLayoutReady(() => {
+      void this.configureNoteQueries();
+      void this.configureGraphVisibility();
+    });
+    this.registerEvent(
+      this.app.workspace.on(
+        "layout-change",
+        () => void this.configureGraphVisibility(),
+      ),
+    );
     this.registerEvent(
       this.app.metadataCache.on("changed", (file, data, cache) =>
         this.noteQueries?.update(file, data, cache),
@@ -202,8 +260,51 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
+        if (file instanceof TFolder) {
+          this.noteQueries?.removeTree(oldPath);
+          const prefix = `${file.path.replace(/\/$/, "")}/`;
+          for (const child of this.app.vault.getFiles()) {
+            if (child.path.startsWith(prefix)) this.noteQueries?.update(child);
+          }
+          const categoryRoots = [
+            `${this.settings.outputFolder}/${COLLECTION_STORAGE_DIRECTORY}/`,
+            `${this.settings.outputFolder}/${LEGACY_COLLECTION_STORAGE_DIRECTORY}/`,
+          ];
+          if (
+            categoryRoots.some(
+              (root) => oldPath.startsWith(root) || file.path.startsWith(root),
+            )
+          ) {
+            void this.recordCollectionPageMoves(
+              this.app.vault
+                .getFiles()
+                .filter((child) => child.path.startsWith(prefix)),
+            ).catch(
+              (error) =>
+                new Notice(
+                  `Collection page path was not registered: ${String(error)}`,
+                ),
+            );
+          }
+          return;
+        }
         this.noteQueries?.remove(oldPath);
-        if (file instanceof TFile) this.noteQueries?.update(file);
+        if (file instanceof TFile) {
+          this.noteQueries?.update(file);
+          if (
+            [
+              `${this.settings.outputFolder}/${COLLECTION_STORAGE_DIRECTORY}/`,
+              `${this.settings.outputFolder}/${LEGACY_COLLECTION_STORAGE_DIRECTORY}/`,
+            ].some((root) => file.path.startsWith(root))
+          ) {
+            void this.recordCollectionPageMoves([file]).catch(
+              (error) =>
+                new Notice(
+                  `Collection page path was not registered: ${String(error)}`,
+                ),
+            );
+          }
+        }
       }),
     );
   }
@@ -211,10 +312,18 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
   onunload(): void {
     this.unloading = true;
     void this.configureNoteQueries();
+    void this.graphVisibility?.apply(
+      false,
+      this.settings.outputFolder || DEFAULT_SETTINGS.outputFolder,
+    );
     if (!this.processing) void this.releaseQueueOwnership();
   }
 
   async saveSettings(): Promise<void> {
+    if (this.layoutTransition)
+      throw new Error(
+        "Wait for the layout operation before changing settings.",
+      );
     this.settings.noteReadFolders ??= [];
     if (this.settings.noteReadFolders.length > 32)
       throw new Error("At most 32 read folders are allowed.");
@@ -245,8 +354,434 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
     }
     await this.saveData(this.settings);
     await this.configureNoteQueries();
+    await this.configureGraphVisibility();
     await this.writeStatusHeartbeat();
     void this.processQueue();
+  }
+
+  async initializeLiteratureStorage(): Promise<void> {
+    if (this.processing || this.layoutTransition || this.unloading)
+      throw new Error("Wait for the current companion operation to finish.");
+    this.layoutTransition = true;
+    try {
+      const directories = await this.queuePaths();
+      await this.claimQueueOwnership();
+      await this.assertQueueEmpty(path.dirname(directories.requests));
+      const root = normalizeVaultRelativePath(this.settings.outputFolder);
+      const markerPath = `${root}/${LITERATURE_LAYOUT_FILE}`;
+      await this.assertVaultPathContained(markerPath);
+      if (await this.activeLiteratureLayout()) return;
+      const adapter = this.app.vault.adapter;
+      if (!(adapter instanceof FileSystemAdapter))
+        throw new Error("Literature layout requires a local filesystem Vault.");
+      const absoluteRoot = path.join(adapter.getBasePath(), ...root.split("/"));
+      const children = await fs
+        .readdir(absoluteRoot)
+        .catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return [];
+          throw error;
+        });
+      if (children.length > 0) {
+        throw new Error(
+          "Existing output contents require a verified migration; nothing was moved.",
+        );
+      }
+      if (
+        this.app.workspace
+          .getLeavesOfType("markdown")
+          .some(
+            (leaf) =>
+              leaf.view instanceof MarkdownView &&
+              leaf.view.file?.path.startsWith(`${root}/`),
+          )
+      ) {
+        throw new Error(
+          "Close active literature notes before enabling the new layout.",
+        );
+      }
+      await this.ensureFolder(root);
+      await this.assertVaultPathContained(markerPath);
+      const marker = {
+        schema: 1,
+        layout: "separated",
+        literatureDirectory: PAPER_STORAGE_DIRECTORY,
+        vaultId: this.settings.vaultId,
+        outputFolder: root,
+        generation: 1,
+      };
+      const absoluteMarker = path.join(absoluteRoot, LITERATURE_LAYOUT_FILE);
+      const temporary = `${absoluteMarker}.${crypto.randomUUID()}.tmp`;
+      try {
+        const handle = await fs.open(temporary, "wx", 0o600);
+        try {
+          await handle.writeFile(JSON.stringify(marker), "utf8");
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        await fs.link(temporary, absoluteMarker);
+      } finally {
+        await fs.rm(temporary, { force: true });
+      }
+      await this.ensureFolder(`${root}/${PAPER_STORAGE_DIRECTORY}`);
+    } finally {
+      this.layoutTransition = false;
+    }
+  }
+
+  private async activeLiteratureLayout() {
+    const root = normalizeVaultRelativePath(this.settings.outputFolder);
+    const relativePath = `${root}/${LITERATURE_LAYOUT_FILE}`;
+    await this.assertVaultPathContained(relativePath);
+    const adapter = this.app.vault.adapter;
+    if (!(adapter instanceof FileSystemAdapter))
+      throw new WriteConflictError(
+        "Literature layout requires a local filesystem Vault.",
+      );
+    const absolute = path.join(
+      adapter.getBasePath(),
+      ...relativePath.split("/"),
+    );
+    const stat = await fs
+      .lstat(absolute)
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+    if (!stat) return null;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16384)
+      throw new WriteConflictError("Unsafe literature layout marker.");
+    return readLiteratureLayoutMarker(
+      JSON.parse(await fs.readFile(absolute, "utf8")),
+      { vaultId: this.settings.vaultId, outputFolder: root },
+    );
+  }
+
+  private recordCollectionPageMoves(files: TFile[]): Promise<void> {
+    this.collectionPathMoveTail = this.collectionPathMoveTail
+      .catch(() => {})
+      .then(async () => {
+        const queueDirectory = this.settings.queueDirectory.trim();
+        if (!queueDirectory || !path.isAbsolute(queueDirectory)) return;
+        const layout = await this.activeLiteratureLayout();
+        if (!layout) return;
+        const outputFolder = normalizeVaultRelativePath(
+          this.settings.outputFolder,
+        );
+        await this.assertQueueOutsideVaultRealPath(queueDirectory);
+        for (const file of files) {
+          if (
+            ![
+              `${outputFolder}/${COLLECTION_STORAGE_DIRECTORY}/`,
+              `${outputFolder}/${LEGACY_COLLECTION_STORAGE_DIRECTORY}/`,
+            ].some((root) => file.path.startsWith(root)) ||
+            ![
+              COLLECTION_INDEX_FILENAME.replace(/\.md$/, ""),
+              LEGACY_COLLECTION_INDEX_FILENAME.replace(/\.md$/, ""),
+            ].includes(file.basename)
+          )
+            continue;
+          const identity = collectionPageIdentity(
+            await this.app.vault.read(file),
+          );
+          if (!identity) continue;
+          await publishCollectionPagePath(
+            queueDirectory,
+            {
+              vaultId: this.settings.vaultId,
+              outputFolder,
+              layoutGeneration: layout.generation,
+            },
+            identity,
+            file.path,
+          );
+        }
+      });
+    return this.collectionPathMoveTail;
+  }
+
+  async previewLiteratureStorageMigration() {
+    const root = normalizeVaultRelativePath(this.settings.outputFolder);
+    const adapter = this.app.vault.adapter;
+    if (!(adapter instanceof FileSystemAdapter))
+      throw new WriteConflictError(
+        "Literature migration requires a local filesystem Vault.",
+      );
+    const preview = await previewLiteratureMigration(root, {
+      files: () =>
+        this.app.vault
+          .getFiles()
+          .map((file) => ({ path: file.path, size: file.stat.size })),
+      read: async (relativePath) => {
+        await this.assertVaultPathContained(relativePath);
+        const file = this.app.vault.getAbstractFileByPath(relativePath);
+        if (!(file instanceof TFile))
+          throw new Error("A migration source disappeared.");
+        return new Uint8Array(await this.app.vault.readBinary(file));
+      },
+      exists: (relativePath) =>
+        this.app.vault.getAbstractFileByPath(relativePath) !== null,
+    });
+    const movedRoots = preview.folders.map((folder) => folder.source);
+    const externalPaths = new Set<string>();
+    for (const [sourcePath, targets] of Object.entries(
+      this.app.metadataCache.resolvedLinks,
+    )) {
+      if (movedRoots.some((root) => isSameOrInsidePath(sourcePath, root)))
+        continue;
+      const referencesMovedFile = Object.keys(targets).some((target) =>
+        movedRoots.some((root) => isSameOrInsidePath(target, root)),
+      );
+      if (!referencesMovedFile || !sourcePath.toLowerCase().endsWith(".md"))
+        continue;
+      if (externalPaths.has(sourcePath)) continue;
+      externalPaths.add(sourcePath);
+      if (externalPaths.size > 10000)
+        throw new WriteConflictError(
+          "Migration has more than 10,000 external Markdown references.",
+        );
+      const file = this.app.vault.getAbstractFileByPath(sourcePath);
+      if (!(file instanceof TFile) || file.stat.size > 32 * 1024 * 1024)
+        throw new WriteConflictError(
+          `Cannot snapshot external Markdown reference: ${sourcePath}`,
+        );
+      const bytes = new Uint8Array(await this.app.vault.readBinary(file));
+      preview.externalFiles ??= [];
+      preview.externalFiles.push({
+        path: sourcePath,
+        size: bytes.byteLength,
+        sha256: sha256Bytes(bytes),
+      });
+    }
+    preview.externalFiles?.sort((left, right) =>
+      left.path.localeCompare(right.path),
+    );
+    preview.conflicts.push(
+      ...(await auditLiteratureMigrationFiles(adapter.getBasePath(), preview)),
+    );
+    return preview;
+  }
+
+  private assertNoMigrationEditors(paths: string[]): void {
+    const active = this.app.workspace
+      .getLeavesOfType("markdown")
+      .filter((leaf) => {
+        const view = leaf.view;
+        const filePath =
+          view instanceof MarkdownView ? view.file?.path : undefined;
+        if (!filePath) return false;
+        return paths.some((root) =>
+          root.endsWith("/")
+            ? isSameOrInsidePath(filePath, root.slice(0, -1))
+            : filePath === root,
+        );
+      });
+    if (active.length)
+      throw new WriteConflictError(
+        "Close open literature notes and external Markdown referrers before migration recovery.",
+      );
+  }
+
+  private async beginLiteratureMigrationOperation(
+    transactionId?: string,
+  ): Promise<{ queueRoot: string; vaultRoot: string; outputFolder: string }> {
+    if (this.processing || this.layoutTransition || this.unloading)
+      throw new Error("Wait for the current companion operation to finish.");
+    this.layoutTransition = true;
+    try {
+      await this.noteQueries?.stop();
+      this.noteQueries = undefined;
+      const adapter = this.app.vault.adapter;
+      if (!(adapter instanceof FileSystemAdapter))
+        throw new WriteConflictError(
+          "Literature migration requires a local filesystem Vault.",
+        );
+      const directories = await this.queuePaths();
+      const queueRoot = path.dirname(directories.requests);
+      await this.claimQueueOwnership();
+      await this.assertQueueEmpty(queueRoot);
+      const active = await activeLiteratureMigration(queueRoot);
+      if (active && (!transactionId || active.transactionId !== transactionId))
+        throw new WriteConflictError(
+          `Migration ${active.transactionId} must be resumed or rolled back first.`,
+        );
+      const outputFolder = normalizeVaultRelativePath(
+        this.settings.outputFolder || DEFAULT_SETTINGS.outputFolder,
+      );
+      this.assertNoMigrationEditors([`${outputFolder}/`]);
+      return {
+        queueRoot,
+        vaultRoot: path.resolve(adapter.getBasePath()),
+        outputFolder,
+      };
+    } catch (error) {
+      this.layoutTransition = false;
+      await this.restartNoteQueriesUnlessMigrating();
+      throw error;
+    }
+  }
+
+  private async restartNoteQueriesUnlessMigrating(): Promise<void> {
+    const configured = this.settings.queueDirectory.trim();
+    if (configured && path.isAbsolute(configured)) {
+      const active = await activeLiteratureMigration(path.resolve(configured));
+      if (active) return;
+    }
+    await this.configureNoteQueries();
+  }
+
+  private async finishLiteratureMigrationOperation(): Promise<void> {
+    this.layoutTransition = false;
+    await this.restartNoteQueriesUnlessMigrating();
+    await this.writeStatusHeartbeat();
+    void this.processQueue();
+  }
+
+  private async waitForMigrationWriters(
+    queueRoot: string,
+    outputFolder: string,
+  ): Promise<void> {
+    const deadline = Date.now() + 30000;
+    while (await activeMigrationWriterCount(queueRoot)) {
+      if (Date.now() >= deadline)
+        throw new Error(
+          "Timed out waiting for Zotero writers. The persistent migration lock remains active; retry recovery after the writer exits.",
+        );
+      await new Promise((resolve) => window.setTimeout(resolve, 100));
+    }
+    await this.assertQueueEmpty(queueRoot);
+    this.assertNoMigrationEditors([`${outputFolder}/`]);
+  }
+
+  private migrationCallbacks(queueRoot: string, outputFolder: string) {
+    return {
+      beforeMutation: () =>
+        this.waitForMigrationWriters(queueRoot, outputFolder),
+      ensureTargetParent: async (target: string) => {
+        await this.ensureFolder(path.posix.dirname(target));
+        await this.assertVaultPathContained(target);
+      },
+      renameFolder: async (source: string, target: string) => {
+        await this.assertVaultPathContained(source);
+        await this.assertVaultPathContained(target);
+        const folder = this.app.vault.getAbstractFileByPath(source);
+        if (!(folder instanceof TFolder))
+          throw new WriteConflictError(
+            `Migration source folder is missing: ${source}`,
+          );
+        if (this.app.vault.getAbstractFileByPath(target))
+          throw new WriteConflictError(
+            `Migration target is occupied: ${target}`,
+          );
+        await this.app.fileManager.renameFile(folder, target);
+      },
+    };
+  }
+
+  private async rememberMigrationId(value: string): Promise<void> {
+    this.settings.migrationTransactionId = value;
+    await this.saveData(this.settings);
+  }
+
+  async executeLiteratureStorageMigration(
+    reviewedPreview?: LiteratureMigrationPreview,
+  ): Promise<void> {
+    const currentPreview = await this.previewLiteratureStorageMigration();
+    if (currentPreview.conflicts.length)
+      throw new WriteConflictError(
+        `Migration preview has conflicts: ${currentPreview.conflicts[0]}`,
+      );
+    if (
+      reviewedPreview &&
+      !sameLiteratureMigrationSnapshot(reviewedPreview, currentPreview)
+    )
+      throw new WriteConflictError(
+        "Migration scope changed after review. Reopen the preview and confirm the new snapshot.",
+      );
+    const preview = reviewedPreview ?? currentPreview;
+    if (preview.conflicts.length)
+      throw new WriteConflictError(
+        `Migration preview has conflicts: ${preview.conflicts[0]}`,
+      );
+    const paths = [
+      ...preview.folders.map((folder) => folder.source),
+      ...(preview.externalFiles ?? []).map((file) => file.path),
+    ];
+    this.assertNoMigrationEditors(paths);
+    const operation = await this.beginLiteratureMigrationOperation();
+    try {
+      const result = await createLiteratureMigration({
+        ...operation,
+        vaultId: this.settings.vaultId,
+        preview,
+        onTransactionCreated: (id) => this.rememberMigrationId(id),
+        ...this.migrationCallbacks(operation.queueRoot, operation.outputFolder),
+      });
+      await this.rememberMigrationId(result.transactionId);
+      new Notice(
+        `Migration ${result.phase}: ${result.folders} folders. Verified backup: ${result.backupDirectory}`,
+        15000,
+      );
+    } catch (error) {
+      const id = String(error).match(/Migration ([a-f0-9-]{36}) paused:/i)?.[1];
+      if (id) await this.rememberMigrationId(id);
+      throw error;
+    } finally {
+      await this.finishLiteratureMigrationOperation();
+    }
+  }
+
+  async resumeLiteratureStorageMigration(): Promise<void> {
+    const id = this.settings.migrationTransactionId.trim();
+    if (!/^[a-f0-9-]{36}$/i.test(id))
+      throw new Error("Enter a valid migration transaction ID first.");
+    const operation = await this.beginLiteratureMigrationOperation(id);
+    try {
+      const result = await resumeLiteratureMigration(
+        operation.queueRoot,
+        id,
+        this.migrationCallbacks(operation.queueRoot, operation.outputFolder),
+      );
+      new Notice(
+        `Migration ${result.phase}: ${result.folders} folders. Backup: ${result.backupDirectory}`,
+        15000,
+      );
+    } finally {
+      await this.finishLiteratureMigrationOperation();
+    }
+  }
+
+  async rollbackLiteratureStorageMigration(): Promise<void> {
+    const id = this.settings.migrationTransactionId.trim();
+    if (!/^[a-f0-9-]{36}$/i.test(id))
+      throw new Error("Enter a valid migration transaction ID first.");
+    const operation = await this.beginLiteratureMigrationOperation(id);
+    try {
+      const result = await rollbackLiteratureMigration(
+        operation.queueRoot,
+        id,
+        this.migrationCallbacks(operation.queueRoot, operation.outputFolder),
+      );
+      new Notice(
+        `Migration ${result.phase}: ${result.folders} folders restored. Backup retained at ${result.backupDirectory}`,
+        15000,
+      );
+    } finally {
+      await this.finishLiteratureMigrationOperation();
+    }
+  }
+
+  private async configureGraphVisibility(): Promise<void> {
+    if (!this.graphVisibility) return;
+    const { failed } = await this.graphVisibility.apply(
+      this.settings.hideZoteroNotesInGraph,
+      this.settings.outputFolder || DEFAULT_SETTINGS.outputFolder,
+    );
+    if (failed > 0) {
+      console.warn(
+        `Zotero Bridge could not update ${failed} Obsidian graph filter(s).`,
+      );
+    }
   }
 
   private configureNoteQueries(): Promise<void> {
@@ -256,6 +791,12 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
         await this.noteQueries?.stop();
         this.noteQueries = undefined;
         if (this.unloading || !this.settings.queueDirectory.trim()) return;
+        if (
+          await activeLiteratureMigration(
+            path.resolve(this.settings.queueDirectory.trim()),
+          )
+        )
+          return;
         const adapter = this.app.vault.adapter;
         if (!(adapter instanceof FileSystemAdapter)) return;
         const service = new NoteQueryService(
@@ -369,6 +910,16 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
     const adapter = this.app.vault.adapter;
     if (!(adapter instanceof FileSystemAdapter)) return;
     const vaultPath = adapter.getBasePath();
+    let layout;
+    let migration;
+    try {
+      [layout, migration] = await Promise.all([
+        this.activeLiteratureLayout(),
+        activeLiteratureMigration(root),
+      ]);
+    } catch {
+      return;
+    }
     const status = {
       schema: 1,
       protocolVersion: COMPANION_PROTOCOL_VERSION,
@@ -379,6 +930,18 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
       vaultPathHash: sha256(path.resolve(vaultPath)),
       lastSeenAt: new Date().toISOString(),
       lastVaultWriteCheck: this.lastVaultWriteCheck,
+      collectionNavigation: {
+        version: 1,
+        enabled: this.settings.collectionNavigationEnabled,
+        layoutGeneration: layout?.generation ?? 0,
+      },
+      literatureMigration: migration
+        ? {
+            active: true,
+            transactionId: migration.transactionId,
+            startedAt: migration.createdAt,
+          }
+        : { active: false },
     };
     this.heartbeatWriting = true;
     try {
@@ -397,17 +960,21 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
   }
 
   private async assertQueueEmpty(queueDirectory: string): Promise<void> {
-    for (const name of ["requests", "responses", "acks", "payloads"]) {
+    for (const name of [
+      "requests",
+      "responses",
+      "acks",
+      "payloads",
+      "navigation/requests",
+      "navigation/responses",
+      "navigation/acks",
+      "note-query/requests",
+    ]) {
       try {
         const entries = await fs.readdir(path.join(queueDirectory, name));
-        const hasPendingEntry = entries.some((entry) =>
-          name === "payloads"
-            ? /^[0-9a-f-]{36}\.bin$/i.test(entry)
-            : /^[0-9a-f-]{36}\.json$/i.test(entry),
-        );
-        if (hasPendingEntry) {
+        if (entries.length > 0) {
           throw new Error(
-            "Process and acknowledge all companion queue entries before changing the queue folder or output folder.",
+            `Process and acknowledge all companion queue entries before changing the output layout; pending entries in ${name} also block migration.`,
           );
         }
       } catch (error) {
@@ -455,7 +1022,7 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
   }
 
   private async processQueue(): Promise<void> {
-    if (this.processing || this.unloading) return;
+    if (this.processing || this.layoutTransition || this.unloading) return;
     const queueRetry = this.retryState.get("$queue");
     if (queueRetry && queueRetry.nextAttemptAt > Date.now()) {
       this.setStatus("Zotero Bridge: waiting to retry queue access");
@@ -481,6 +1048,20 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
         throw error;
       }
       this.retryState.delete("$queue");
+      const migration = await activeLiteratureMigration(
+        path.dirname(directories.requests),
+      );
+      if (migration) {
+        if (this.settings.migrationTransactionId !== migration.transactionId) {
+          await this.rememberMigrationId(migration.transactionId);
+        }
+        this.setStatus(
+          "Zotero Bridge: literature migration recovery required",
+          `Migration ${migration.transactionId} is active. Resume or roll it back in the plugin settings before processing queued writes.`,
+        );
+        return;
+      }
+      await this.processCollectionRequests(path.dirname(directories.requests));
       await this.collectAcknowledged(directories);
       const names = (await fs.readdir(directories.requests))
         .filter((name) => /^[0-9a-f-]{36}\.json$/i.test(name))
@@ -585,6 +1166,64 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
     } finally {
       this.processing = false;
       if (this.unloading) await this.releaseQueueOwnership();
+    }
+  }
+
+  private async processCollectionRequests(
+    queueDirectory: string,
+  ): Promise<void> {
+    if (!this.settings.collectionNavigationEnabled || this.unloading) return;
+    const retry = this.retryState.get("$navigation");
+    if (retry && retry.nextAttemptAt > Date.now()) return;
+    try {
+      const layout = await this.activeLiteratureLayout();
+      if (!layout) return;
+      await processCollectionQueue(
+        {
+          queueDirectory,
+          vaultId: this.settings.vaultId,
+          outputFolder: this.settings.outputFolder,
+          layoutGeneration: layout.generation,
+        },
+        {
+          read: async (relativePath) => {
+            await this.assertVaultPathContained(relativePath);
+            const file = this.app.vault.getAbstractFileByPath(relativePath);
+            if (file === null) return null;
+            if (!(file instanceof TFile))
+              throw new WriteConflictError("Collection path is not a file.");
+            return this.app.vault.read(file);
+          },
+          replace: async (relativePath, expected, next) => {
+            await this.assertVaultPathContained(relativePath);
+            if (isInsideActiveEditor(this.app, relativePath)) return false;
+            if (expected === null) {
+              await this.ensureFolder(path.posix.dirname(relativePath));
+              await this.assertVaultPathContained(relativePath);
+              if (this.app.vault.getAbstractFileByPath(relativePath))
+                return false;
+              await this.app.vault.create(relativePath, next);
+              return true;
+            }
+            const file = this.app.vault.getAbstractFileByPath(relativePath);
+            if (!(file instanceof TFile)) return false;
+            let applied = false;
+            await this.app.vault.process(file, (current) => {
+              if (
+                current !== expected ||
+                isInsideActiveEditor(this.app, relativePath)
+              )
+                return current;
+              applied = true;
+              return next;
+            });
+            return applied;
+          },
+        },
+      );
+      this.retryState.delete("$navigation");
+    } catch {
+      this.scheduleRetry("$navigation");
     }
   }
 
@@ -693,6 +1332,17 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
       this.settings.outputFolder,
     );
     await this.assertVaultPathContained(relativePath);
+    const marker = await this.activeLiteratureLayout();
+    if (marker) {
+      assertLiteratureWritePath(relativePath, marker);
+      if (request.operation === "move")
+        assertLiteratureWritePath(request.moveFromRelativePath, marker);
+      if (
+        request.operation !== "create-resource" &&
+        request.recoveryRelativePath
+      )
+        assertLiteratureWritePath(request.recoveryRelativePath, marker);
+    }
     if (request.operation === "create-resource") {
       return this.applyResourceRequest(request, relativePath);
     }
@@ -1025,6 +1675,133 @@ export default class ZoteroObsidianBridgePlugin extends Plugin {
   }
 }
 
+class LiteratureMigrationReviewModal extends Modal {
+  private running = false;
+
+  constructor(
+    app: App,
+    private readonly preview: LiteratureMigrationPreview,
+    private readonly migrate?: () => Promise<void>,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText("Review literature migration");
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("p", {
+      text: "This operation moves only the listed recognized literature folders. It creates and verifies a source backup outside the Vault before moving anything.",
+    });
+    contentEl.createEl("p", {
+      text: `${this.preview.folders.length} folders · ${this.preview.folders.reduce((sum, folder) => sum + folder.files.length, 0)} files · ${formatBytes(this.preview.totalBytes)}. ${this.preview.externalFiles?.length ?? 0} external Markdown referrers are snapshotted for rollback but are not moved.`,
+    });
+    contentEl.createEl("p", {
+      text: "The whole Vault, .obsidian configuration, and PDFs are not migrated. Any unrecognized file inside a candidate folder is a conflict and blocks execution.",
+    });
+
+    const folderList = contentEl.createEl("ul", {
+      cls: "zob-migration-folder-list",
+    });
+    const appendPagedFiles = (
+      details: HTMLDetailsElement,
+      files: { path: string; size: number }[],
+    ): void => {
+      const list = details.createEl("ul");
+      const pageSize = 200;
+      let rendered = 0;
+      let initialized = false;
+      const more = details.createEl("button", { text: "Load first 200 files" });
+      more.hidden = files.length <= pageSize;
+
+      const appendPage = (): void => {
+        const end = Math.min(rendered + pageSize, files.length);
+        for (; rendered < end; rendered++) {
+          const file = files[rendered];
+          list.createEl("li", {
+            text: `${file.path} · ${formatBytes(file.size)}`,
+          });
+        }
+        more.hidden = rendered >= files.length;
+        if (!more.hidden) {
+          more.setText(
+            `Load next ${Math.min(pageSize, files.length - rendered)} files (${rendered}/${files.length} shown)`,
+          );
+        }
+      };
+
+      details.addEventListener("toggle", () => {
+        if (!details.open || initialized) return;
+        initialized = true;
+        appendPage();
+      });
+      more.addEventListener("click", appendPage);
+    };
+
+    for (const folder of this.preview.folders) {
+      const item = folderList.createEl("li");
+      item.createEl("strong", { text: folder.source });
+      item.createEl("span", {
+        text: ` → ${folder.target} · ${folder.files.length} files · ${formatBytes(folder.files.reduce((sum, file) => sum + file.size, 0))}`,
+      });
+      const details = item.createEl("details");
+      details.createEl("summary", {
+        text: `Inspect included files (${folder.files.length})`,
+      });
+      appendPagedFiles(details, folder.files);
+    }
+
+    const externalFiles = this.preview.externalFiles ?? [];
+    if (externalFiles.length) {
+      const details = contentEl.createEl("details");
+      details.createEl("summary", {
+        text: `External Markdown referrers backed up, not moved (${externalFiles.length})`,
+      });
+      appendPagedFiles(details, externalFiles);
+    }
+
+    if (this.preview.conflicts.length) {
+      contentEl.createEl("h3", { text: "Conflicts: migration is blocked" });
+      const conflicts = contentEl.createEl("ul");
+      for (const conflict of this.preview.conflicts)
+        conflicts.createEl("li", { text: conflict });
+    }
+
+    const footer = contentEl.createDiv({ cls: "modal-button-container" });
+    const close = footer.createEl("button", { text: "Close" });
+    close.addEventListener("click", () => this.close());
+    if (this.migrate) {
+      const migrate = footer.createEl("button", {
+        text: "Confirm and migrate",
+        cls: "mod-cta",
+      });
+      migrate.disabled =
+        this.preview.conflicts.length > 0 || this.preview.folders.length === 0;
+      migrate.addEventListener("click", async () => {
+        if (this.running || migrate.disabled || !this.migrate) return;
+        this.running = true;
+        migrate.disabled = true;
+        migrate.setText("Rechecking snapshot…");
+        try {
+          await this.migrate();
+          this.close();
+        } catch (error) {
+          new Notice(String(error), 15000);
+          this.running = false;
+          migrate.disabled = false;
+          migrate.setText("Confirm and migrate");
+        }
+      });
+    }
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
 class BridgeSettingTab extends PluginSettingTab {
   constructor(
     app: App,
@@ -1062,6 +1839,128 @@ class BridgeSettingTab extends PluginSettingTab {
         text.setValue(this.plugin.settings.outputFolder);
         this.commitOnBlur(text, "outputFolder");
       });
+    new Setting(containerEl)
+      .setName("Hide Zotero literature notes in graph")
+      .setDesc(
+        "Hide notes in the configured output folder from global and local graph views. This only changes graph filters; it does not modify notes, links, or sync data.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.hideZoteroNotesInGraph)
+          .onChange(async (value) => {
+            const previous = this.plugin.settings.hideZoteroNotesInGraph;
+            this.plugin.settings.hideZoteroNotesInGraph = value;
+            try {
+              await this.plugin.saveSettings();
+            } catch (error) {
+              this.plugin.settings.hideZoteroNotesInGraph = previous;
+              new Notice(String(error));
+              this.display();
+            }
+          }),
+      );
+    new Setting(containerEl)
+      .setName("Collection navigation")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.collectionNavigationEnabled)
+          .onChange(async (value) => {
+            const previous = this.plugin.settings.collectionNavigationEnabled;
+            this.plugin.settings.collectionNavigationEnabled = value;
+            try {
+              await this.plugin.saveSettings();
+            } catch (error) {
+              this.plugin.settings.collectionNavigationEnabled = previous;
+              new Notice(String(error));
+              this.display();
+            }
+          }),
+      );
+    new Setting(containerEl)
+      .setName("Separated literature storage")
+      .addButton((button) =>
+        button.setButtonText("Initialize").onClick(async () => {
+          try {
+            await this.plugin.initializeLiteratureStorage();
+            new Notice("Separated literature storage is ready.");
+          } catch (error) {
+            new Notice(String(error));
+          }
+        }),
+      );
+    new Setting(containerEl)
+      .setName("Literature migration")
+      .setDesc(
+        "Preview, migrate, resume an interrupted transaction, or roll back only when the saved hashes still match. The source backup is retained outside the Vault in the shared queue folder.",
+      )
+      .addText((text) => {
+        text
+          .setPlaceholder("Migration transaction ID")
+          .setValue(this.plugin.settings.migrationTransactionId);
+        text.inputEl.addEventListener(
+          "blur",
+          () => void this.commitMigrationTransactionId(text.getValue()),
+        );
+      })
+      .addButton((button) =>
+        button.setButtonText("Preview").onClick(async () => {
+          try {
+            const preview =
+              await this.plugin.previewLiteratureStorageMigration();
+            new LiteratureMigrationReviewModal(this.app, preview).open();
+          } catch (error) {
+            new Notice(String(error));
+          }
+        }),
+      )
+      .addButton((button) =>
+        button
+          .setButtonText("Migrate")
+          .setCta()
+          .onClick(async () => {
+            try {
+              const preview =
+                await this.plugin.previewLiteratureStorageMigration();
+              new LiteratureMigrationReviewModal(this.app, preview, () =>
+                this.plugin.executeLiteratureStorageMigration(preview),
+              ).open();
+            } catch (error) {
+              new Notice(String(error), 15000);
+            }
+          }),
+      )
+      .addButton((button) =>
+        button.setButtonText("Resume").onClick(async () => {
+          const id = this.plugin.settings.migrationTransactionId.trim();
+          if (
+            !window.confirm(
+              `Resume migration ${id || "(no transaction ID)"}? The plugin will verify the journal, backup, source/destination hashes, and then continue only unambiguous moves.`,
+            )
+          )
+            return;
+          try {
+            await this.plugin.resumeLiteratureStorageMigration();
+          } catch (error) {
+            new Notice(String(error), 15000);
+          }
+        }),
+      )
+      .addButton((button) =>
+        button.setButtonText("Rollback").onClick(async () => {
+          const id = this.plugin.settings.migrationTransactionId.trim();
+          if (
+            !window.confirm(
+              `Roll back migration ${id || "(no transaction ID)"}? Rollback stops on any unexpected or changed file and never overwrites it.`,
+            )
+          )
+            return;
+          try {
+            await this.plugin.rollbackLiteratureStorageMigration();
+          } catch (error) {
+            new Notice(String(error), 15000);
+          }
+        }),
+      );
     new Setting(containerEl)
       .setName("Vault access")
       .setDesc(
@@ -1143,5 +2042,19 @@ class BridgeSettingTab extends PluginSettingTab {
     text.inputEl.addEventListener("keydown", (event) => {
       if (event.key === "Enter") text.inputEl.blur();
     });
+  }
+
+  private async commitMigrationTransactionId(value: string): Promise<void> {
+    const previous = this.plugin.settings.migrationTransactionId;
+    const next = value.trim();
+    if (next === previous) return;
+    this.plugin.settings.migrationTransactionId = next;
+    try {
+      await this.plugin.saveSettings();
+    } catch (error) {
+      this.plugin.settings.migrationTransactionId = previous;
+      new Notice(String(error));
+      this.display();
+    }
   }
 }

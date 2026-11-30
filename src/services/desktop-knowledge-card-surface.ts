@@ -33,7 +33,7 @@ import {
   getDesktopWindowRegistration,
   makeDesktopGroupIdentity,
 } from "./desktop-window-registry.ts";
-import { installNoteUIStyles, noteIconButton } from "./note-ui.ts";
+import { installNoteUIStyles, noteIconButton, noteLabels } from "./note-ui.ts";
 import {
   disposeMarkdownPreviewImages,
   syncMarkdownPreviewImages,
@@ -177,6 +177,7 @@ export class DesktopKnowledgeCardSurface implements KnowledgeCardSurface {
   private readonly onCardLink?: KnowledgeCardSurfaceOptions["onCardLink"];
   private readonly onExternalLink?: KnowledgeCardSurfaceOptions["onExternalLink"];
   private readonly collapseButton?: HTMLButtonElement;
+  private readonly bringToFrontButton?: HTMLButtonElement;
   private readonly rootAnchors = new Map<string, HTMLElement>();
   private readonly edgeAnchors = new Map<string, HTMLElement[]>();
   private readonly anchorObservers = new Map<
@@ -225,6 +226,16 @@ export class DesktopKnowledgeCardSurface implements KnowledgeCardSurface {
     (this.doc.body ?? this.doc.documentElement!).append(this.staging);
 
     if (options.controlHost) {
+      const bringToFrontButton = noteIconButton(
+        this.doc,
+        "bringToFront",
+        noteLabels(this.doc).bringToFront,
+      );
+      bringToFrontButton.hidden = true;
+      bringToFrontButton.addEventListener("click", this.bringAllToFront);
+      options.controlHost.append(bringToFrontButton);
+      this.bringToFrontButton = bringToFrontButton;
+
       const button = noteIconButton(
         this.doc,
         "collapse",
@@ -367,6 +378,7 @@ export class DesktopKnowledgeCardSurface implements KnowledgeCardSurface {
     entry.leaseID = result.lease.id;
     entry.windowGeneration = result.lease.generation;
     entry.window = result.window as ManagedWindow;
+    this.syncBringToFrontButton();
     entry.mounted = (result.ready ?? Promise.resolve(result.window))
       .then((window) => {
         this.mountInWindow(key, window as ManagedWindow);
@@ -441,6 +453,7 @@ export class DesktopKnowledgeCardSurface implements KnowledgeCardSurface {
     entry.panel.remove();
     if (!this.entries.size && this.collapseButton)
       this.collapseButton.hidden = true;
+    this.syncBringToFrontButton();
     this.scheduleGeometry();
   }
 
@@ -489,6 +502,19 @@ export class DesktopKnowledgeCardSurface implements KnowledgeCardSurface {
     this.staging.remove();
     this.collapseButton?.removeEventListener("click", this.onCollapse);
     this.collapseButton?.remove();
+    this.bringToFrontButton?.removeEventListener("click", this.bringAllToFront);
+    this.bringToFrontButton?.remove();
+  }
+
+  private readonly bringAllToFront = (): void => {
+    this.group.bringAllToFront();
+  };
+
+  private syncBringToFrontButton(): void {
+    if (!this.bringToFrontButton) return;
+    this.bringToFrontButton.hidden = ![...this.entries.values()].some(
+      (entry) => !entry.fallback && entry.window && !entry.window.closed,
+    );
   }
 
   private groupRegistryCount(): number {
@@ -918,6 +944,7 @@ export class DesktopKnowledgeCardSurface implements KnowledgeCardSurface {
     if (entry.leaseID) this.group.close(entry.leaseID);
     entry.leaseID = undefined;
     entry.window = undefined;
+    this.syncBringToFrontButton();
     entry.panel.dataset.desktopWindowFallback = "true";
     entry.panel.dataset.desktopWindowError = error.slice(0, 240);
     if (entry.panel.ownerDocument !== this.doc)

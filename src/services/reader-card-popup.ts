@@ -30,6 +30,23 @@ import {
   getPopupSizeConstraints,
 } from "../core/reader-popup-size.ts";
 import { installReaderMathStyles } from "./reader-math-styles.ts";
+import {
+  initialReaderCardMode,
+  type ReaderCardMode,
+} from "../core/reader-preview.ts";
+import { createReaderPreviewZoomControls } from "./reader-preview-controls.ts";
+import { bindReaderPreviewTextSelection } from "./reader-preview-selection.ts";
+
+export interface ReaderCardPopupOptions {
+  initialMode?: ReaderCardMode;
+  previewScrollTop?: number;
+  editorSelection?: {
+    start: number;
+    end: number;
+    direction: NonNullable<HTMLTextAreaElement["selectionDirection"]>;
+  };
+  focusEditor?: boolean;
+}
 
 export interface MountedReaderCardPopup {
   element: HTMLElement;
@@ -76,13 +93,21 @@ const styles = `
 .zob-reader-card-modes { padding: 6px 8px 0; }
 .zob-reader-card-modes button { min-width: 54px; border-color: var(--material-divider, #d6dcda); }
 .zob-reader-card-modes button[aria-pressed="true"] { color: var(--zob-accent-strong); background: var(--zob-accent-soft); border-color: var(--zob-accent); }
+.zob-reader-card-modes .zob-note-link-status { order: 2; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zob-reader-card-preview-zoom { display: flex !important; flex-direction: row !important; align-items: center !important; justify-content: flex-end; gap: 4px; order: 3; flex: 0 0 auto; margin-left: auto; white-space: nowrap; writing-mode: horizontal-tb; }
+.zob-reader-card-preview-zoom[hidden] { display: none !important; }
+.zob-reader-card-preview-zoom-value { flex: 0 0 40px; color: var(--material-text-secondary, #5e6965); font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; }
+.zob-reader-card-preview-zoom button { display: inline-flex !important; align-items: center !important; justify-content: center !important; box-sizing: border-box; flex: 0 0 28px; width: 28px; min-width: 28px; height: 28px; margin: 0; padding: 0; text-align: center; font-size: 16px; line-height: 1; }
+.zob-reader-card-preview-zoom button:disabled { opacity: 0.45; cursor: default; }
 .zob-reader-card-body { min-width: 0; min-height: 0; margin: 6px 8px; overflow: hidden; border: 1px solid var(--material-divider, #d6dcda); border-radius: 4px; }
 .zob-reader-card-editor, .zob-reader-card-preview { width: 100%; height: 100%; min-height: 0; overflow: auto; }
+.zob-reader-card-preview.preview-popup { display: block; max-width: none; max-height: none; }
 .zob-reader-card-editor.label-popup { position: static !important; left: auto !important; padding: 0 !important; }
 .zob-reader-card-editor.label-popup::before, .zob-reader-card-editor.label-popup::after { content: none !important; display: none !important; }
 .zob-reader-card-textarea { display: block; width: 100%; height: 100%; min-height: 0; padding: 8px; resize: none; border: 0; outline: 0; color: inherit; background: transparent; font: inherit; line-height: 1.45; }
 .zob-reader-card-textarea:focus-visible { box-shadow: inset 0 0 0 2px var(--zob-accent); }
-.zob-reader-card-preview { padding: 8px 10px; overflow-wrap: anywhere; }
+.zob-reader-card-preview { padding: 8px 10px; overflow-wrap: anywhere; font-size: var(--zob-reader-preview-font-size, 13px); user-select: text !important; -moz-user-select: text !important; }
+.zob-reader-card-preview * { user-select: text !important; -moz-user-select: text !important; }
 .zob-reader-card-preview > :first-child { margin-top: 0; }
 .zob-reader-card-preview > :last-child { margin-bottom: 0; }
 .zob-reader-card-preview.markdown-body h1,
@@ -188,6 +213,7 @@ export async function mountReaderCardPopup(
   annotation: Zotero.Item,
   reference: AnnotationCardReference,
   expectedPendingContent?: UserNoteContent | null,
+  options: ReaderCardPopupOptions = {},
 ): Promise<MountedReaderCardPopup> {
   installReaderCardStyles(doc);
   const { bridge, session } = createMarkdownEditorRuntime(reference);
@@ -201,6 +227,8 @@ export async function mountReaderCardPopup(
       "An active editor has different content; the pending draft was preserved.",
     );
   }
+  const initialMode =
+    options.initialMode ?? initialReaderCardMode(initial.content.markdown);
   const root = doc.createElement("section");
   root.className = "zob-reader-popup-prototype zob-reader-card";
   root.setAttribute("role", "group");
@@ -249,11 +277,11 @@ export async function mountReaderCardPopup(
   const editMode = doc.createElement("button");
   editMode.type = "button";
   editMode.textContent = getString("reader-card-edit");
-  editMode.setAttribute("aria-pressed", "true");
+  editMode.setAttribute("aria-pressed", String(initialMode === "edit"));
   const previewMode = doc.createElement("button");
   previewMode.type = "button";
   previewMode.textContent = getString("reader-card-preview");
-  previewMode.setAttribute("aria-pressed", "false");
+  previewMode.setAttribute("aria-pressed", String(initialMode === "preview"));
   modes.append(editMode, previewMode);
 
   const body = doc.createElement("div");
@@ -262,8 +290,12 @@ export async function mountReaderCardPopup(
   editorHost.className = "zob-reader-card-editor";
   const preview = doc.createElement("div");
   preview.className = "zob-reader-card-preview markdown-body";
-  preview.hidden = true;
+  preview.hidden = initialMode !== "preview";
+  editorHost.hidden = initialMode === "preview";
   body.append(editorHost, preview);
+  const previewZoom = createReaderPreviewZoomControls(doc, preview);
+  previewZoom.setVisible(initialMode === "preview");
+  modes.append(previewZoom.element);
 
   const context = doc.createElement("details");
   context.className = "zob-reader-card-context";
@@ -430,39 +462,46 @@ export async function mountReaderCardPopup(
   );
   const removeTextEntryMarker = markReaderEditorAsTextEntry(editorHost);
 
-  const renderPreview = () => {
+  const renderPreview = async (restoreScrollTop?: number): Promise<void> => {
     const generation = ++previewGeneration;
     const markdownText = session.snapshot().content.markdown;
-    void renderCardMarkdown(markdownText, reference, doc)
-      .then((rendered) => {
-        if (disposed || generation !== previewGeneration) {
-          rendered.dispose();
-          return;
-        }
-        renderedPreview?.dispose();
-        renderedPreview = rendered;
-        preview.innerHTML = rendered.html;
-        knowledgeCard.refreshRelations();
-      })
-      .catch((error) => {
-        if (generation !== previewGeneration) return;
-        preview.textContent = String(error);
-      });
+    try {
+      const rendered = await renderCardMarkdown(markdownText, reference, doc);
+      if (disposed || generation !== previewGeneration) {
+        rendered.dispose();
+        return;
+      }
+      renderedPreview?.dispose();
+      renderedPreview = rendered;
+      preview.innerHTML = rendered.html;
+      if (restoreScrollTop !== undefined) {
+        preview.scrollTop = Math.max(0, restoreScrollTop);
+        doc.defaultView?.requestAnimationFrame(() => {
+          if (!disposed && root.isConnected)
+            preview.scrollTop = Math.max(0, restoreScrollTop);
+        });
+      }
+      knowledgeCard.refreshRelations();
+    } catch (error) {
+      if (generation !== previewGeneration) return;
+      preview.textContent = String(error);
+    }
   };
 
   function schedulePreview(): void {
     if (renderTimer) clearTimeout(renderTimer);
-    renderTimer = setTimeout(renderPreview, 120);
+    renderTimer = setTimeout(() => void renderPreview(), 120);
   }
 
-  const setMode = (mode: "edit" | "preview") => {
+  const setMode = (mode: ReaderCardMode, focusEditor = true) => {
     const editing = mode === "edit";
     editorHost.hidden = !editing;
     preview.hidden = editing;
+    previewZoom.setVisible(!editing);
     editMode.setAttribute("aria-pressed", String(editing));
     previewMode.setAttribute("aria-pressed", String(!editing));
-    if (editing) editor.focus();
-    else renderPreview();
+    if (editing && focusEditor) editor.focus();
+    else if (!editing) void renderPreview();
   };
   editMode.addEventListener("click", () => setMode("edit"));
   previewMode.addEventListener("click", () => setMode("preview"));
@@ -540,6 +579,7 @@ export async function mountReaderCardPopup(
     },
     status: createLinkStatus(modes),
   });
+  const disposePreviewSelection = bindReaderPreviewTextSelection(preview);
   const view = session.attachView((snapshot) => {
     void Promise.resolve().then(() => {
       if (!disposed) knowledgeCard.refreshRelations();
@@ -561,6 +601,19 @@ export async function mountReaderCardPopup(
     status.title = snapshot.error || status.textContent;
   });
   sessionViewID = view.id;
+
+  if (initialMode === "preview") {
+    await renderPreview(options.previewScrollTop);
+  }
+  if (options.editorSelection) {
+    const { start, end, direction } = options.editorSelection;
+    editor.setSelectionRange(
+      Math.min(start, editor.value.length),
+      Math.min(end, editor.value.length),
+      direction,
+    );
+    if (options.focusEditor) editor.focus();
+  }
 
   const captureEditorContent = () => {
     const snapshot = session.snapshot();
@@ -623,6 +676,8 @@ export async function mountReaderCardPopup(
       disposeCompletion();
       knowledgeCard.dispose();
       disposeNoteLinks();
+      disposePreviewSelection();
+      previewZoom.dispose();
       modeChangeReadOnly = null;
       windowView?.removeEventListener("resize", onViewportResize);
       removeTextEntryMarker();

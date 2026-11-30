@@ -2,6 +2,7 @@ pref("vaultPath", "");
 pref("outputFolder", "Zotero Literature");
 pref("writerMode", "direct");
 pref("readerMode", "native");
+pref("readerPreviewFontPercent", 100);
 pref("desktopKnowledgeCards", false);
 pref("inlineKnowledgeCardLines", true);
 pref("desktopKnowledgeCardLines", true);

@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { clearInterval, clearTimeout, setTimeout } from "node:timers";
-import { statSync } from "node:fs";
+import { statSync, readdirSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import vm from "node:vm";
 import { hasSameMarkdownExceptUpdatedAt } from "../../src/core/markdown.ts";
+import { splitCollectionIndex } from "../../src/core/collection-index.ts";
 
 const output = path.resolve(".scaffold/obsidian-plugin/main.js");
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "zob-r3-test-"));
@@ -27,14 +28,24 @@ class TFile {
   }
 }
 class TFolder {
-  constructor(folderPath) {
+  constructor(folderPath, children = []) {
     this.path = folderPath;
+    this.children = children;
   }
 }
 class MarkdownView {
   constructor(file) {
     this.file = file;
   }
+}
+class FakeModal {
+  constructor(app) {
+    this.app = app;
+    this.titleEl = { setText() {} };
+    this.contentEl = { empty() {} };
+  }
+  open() {}
+  close() {}
 }
 class FakePlugin {
   constructor(app) {
@@ -94,6 +105,7 @@ const runtimeRequire = (specifier) => {
     return {
       FileSystemAdapter: FakeFileSystemAdapter,
       MarkdownView,
+      Modal: FakeModal,
       Notice: FakeNotice,
       Plugin: FakePlugin,
       PluginSettingTab: FakePluginSettingTab,
@@ -143,6 +155,24 @@ async function createApp(vaultRoot) {
   const leaves = [];
   const vault = {
     adapter: new FakeFileSystemAdapter(vaultRoot),
+    getFiles() {
+      const files = [];
+      const visit = (relative) => {
+        for (const entry of readdirSync(path.join(vaultRoot, relative), {
+          withFileTypes: true,
+        })) {
+          const next = relative ? `${relative}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) visit(next);
+          else if (entry.isFile()) {
+            const file = new TFile(next);
+            file.stat = statSync(path.join(vaultRoot, next));
+            files.push(file);
+          }
+        }
+      };
+      visit("");
+      return files;
+    },
     async read(file) {
       return fs.readFile(path.join(vaultRoot, file.path), "utf8");
     },
@@ -177,7 +207,14 @@ async function createApp(vaultRoot) {
     getAbstractFileByPath(filePath) {
       try {
         const stat = statSync(path.join(vaultRoot, filePath));
-        return stat.isDirectory() ? new TFolder(filePath) : new TFile(filePath);
+        return stat.isDirectory()
+          ? new TFolder(
+              filePath,
+              readdirSync(path.join(vaultRoot, filePath)).map((name) => ({
+                path: `${filePath}/${name}`,
+              })),
+            )
+          : new TFile(filePath);
       } catch (error) {
         if (error.code === "ENOENT") return null;
         throw error;
@@ -188,6 +225,7 @@ async function createApp(vaultRoot) {
     leaves,
     app: {
       vault,
+      metadataCache: { resolvedLinks: {} },
       fileManager: {
         async renameFile(file, newPath) {
           await vault.rename(file, newPath);
@@ -777,6 +815,188 @@ try {
       .catch(() => false),
     false,
   );
+
+  const navigationRoot = path.join(queueDirectory, "navigation");
+  const navigationPath = "Zotero Literature/分类/Library/Math/文献列表.md";
+  const navigationRequest = {
+    version: 1,
+    requestId: randomUUID(),
+    vaultId,
+    outputFolder: "Zotero Literature",
+    relativePath: navigationPath,
+    collectionId: "user:0/collection/MATH",
+    layoutGeneration: 1,
+    baseManaged: null,
+    managed: "# Math\n- [[Zotero Literature/文献/Alpha/Paper|Alpha]]\n",
+  };
+  await fs.mkdir(path.join(navigationRoot, "requests"), { recursive: true });
+  await fs.writeFile(
+    path.join(
+      navigationRoot,
+      "requests",
+      `${navigationRequest.requestId}.json`,
+    ),
+    JSON.stringify(navigationRequest),
+  );
+  // Disabled by default; a queued navigation request cannot enable the feature.
+  await plugin.processQueue();
+  assert.equal(app.vault.getAbstractFileByPath(navigationPath), null);
+  const layoutMarkerPath = path.join(
+    vaultRoot,
+    "Zotero Literature/.bridge-literature-layout.json",
+  );
+  await fs.writeFile(
+    layoutMarkerPath,
+    JSON.stringify({
+      schema: 1,
+      layout: "separated",
+      vaultId,
+      outputFolder: "Zotero Literature",
+      generation: 1,
+    }),
+  );
+  plugin.settings.collectionNavigationEnabled = true;
+  leaves.push({ view: new MarkdownView(new TFile(navigationPath)) });
+  await plugin.processQueue();
+  assert.equal(app.vault.getAbstractFileByPath(navigationPath), null);
+  leaves.length = 0;
+  await plugin.processQueue();
+  const navigationFirst = await fs.readFile(
+    path.join(vaultRoot, navigationPath),
+    "utf8",
+  );
+  const navigationReceipt = JSON.parse(
+    await fs.readFile(
+      path.join(
+        navigationRoot,
+        "responses",
+        `${navigationRequest.requestId}.json`,
+      ),
+      "utf8",
+    ),
+  );
+  assert.equal(navigationReceipt.status, "applied");
+  assert.equal(navigationReceipt.revision, sha256(navigationFirst));
+  await fs.appendFile(
+    path.join(vaultRoot, navigationPath),
+    "\n## User notes\nKeep me.\n",
+  );
+  const navigationNext = {
+    ...navigationRequest,
+    requestId: randomUUID(),
+    baseManaged: splitCollectionIndex(navigationFirst).managed,
+    managed: "# Math\n- [[Zotero Literature/文献/Beta/Paper|Beta]]\n",
+  };
+  await fs.writeFile(
+    path.join(navigationRoot, "requests", `${navigationNext.requestId}.json`),
+    JSON.stringify(navigationNext),
+  );
+  await plugin.processQueue();
+  const navigationUpdated = await fs.readFile(
+    path.join(vaultRoot, navigationPath),
+    "utf8",
+  );
+  assert.match(navigationUpdated, /Beta/);
+  assert.match(navigationUpdated, /User notes\nKeep me./);
+  for (const request of [navigationRequest, navigationNext]) {
+    await fs.writeFile(
+      path.join(navigationRoot, "acks", `${request.requestId}.json`),
+      JSON.stringify({
+        version: 1,
+        requestId: request.requestId,
+        vaultId,
+        layoutGeneration: 1,
+      }),
+    );
+  }
+  await plugin.processQueue();
+  for (const name of ["requests", "responses", "acks"])
+    assert.deepEqual(await fs.readdir(path.join(navigationRoot, name)), []);
+  await fs.rm(layoutMarkerPath);
+
+  const previewPaperPath = "Zotero Literature/Preview/Paper.md";
+  const previewPaperContent =
+    "---\ntype: zotero-paper\nbridge_source_id: user:0/paper/PREVIEW\nbridge_paper_id: user:0/paper/PREVIEW\nzotero_library: user:0\n---\nPreview only\n";
+  await app.vault.create(previewPaperPath, previewPaperContent);
+  const migrationPreview = await plugin.previewLiteratureStorageMigration();
+  assert.ok(
+    migrationPreview.folders.some(
+      (folder) => folder.source === "Zotero Literature/Preview",
+    ),
+  );
+  assert.equal(
+    await fs.readFile(path.join(vaultRoot, previewPaperPath), "utf8"),
+    previewPaperContent,
+  );
+  assert.equal(
+    app.vault.getAbstractFileByPath("Zotero Literature/文献/Preview"),
+    null,
+  );
+  await assert.rejects(
+    plugin.initializeLiteratureStorage(),
+    /verified migration/,
+  );
+  assert.equal(
+    app.vault.getAbstractFileByPath(
+      "Zotero Literature/.bridge-literature-layout.json",
+    ),
+    null,
+  );
+  const separated = await createApp(path.join(root, "separated-vault"));
+  const separatedQueue = path.join(root, "separated-queue");
+  const separatedId = randomUUID();
+  const separatedPlugin = makePlugin(
+    separated.app,
+    separatedQueue,
+    separatedId,
+  );
+  try {
+    await separatedPlugin.processQueue();
+    await separatedPlugin.initializeLiteratureStorage();
+    const markerPath = path.join(
+      root,
+      "separated-vault",
+      "Zotero Literature",
+      ".bridge-literature-layout.json",
+    );
+    const marker = await fs.readFile(markerPath, "utf8");
+    assert.equal(JSON.parse(marker).vaultId, separatedId);
+    const visibleLookup = separated.app.vault.getAbstractFileByPath.bind(
+      separated.app.vault,
+    );
+    separated.app.vault.getAbstractFileByPath = (relative) =>
+      relative.endsWith("/.bridge-literature-layout.json")
+        ? null
+        : visibleLookup(relative);
+    assert.ok(
+      separated.app.vault.getAbstractFileByPath(
+        "Zotero Literature/Papers",
+      ) instanceof TFolder,
+    );
+    await separatedPlugin.initializeLiteratureStorage();
+    assert.equal(await fs.readFile(markerPath, "utf8"), marker);
+    const lateLegacy = makeRequest({ targetVaultId: separatedId });
+    await enqueue(separatedQueue, lateLegacy);
+    await separatedPlugin.processQueue();
+    assert.equal(
+      (await responseFor(separatedQueue, lateLegacy.requestId)).status,
+      "conflict",
+    );
+    assert.equal(
+      separated.app.vault.getAbstractFileByPath(lateLegacy.relativePath),
+      null,
+    );
+    const separatedWrite = makeRequest({ targetVaultId: separatedId });
+    separatedWrite.relativePath = `Zotero Literature/Papers/Paper/Annotations/${separatedWrite.cardId}.md`;
+    await enqueue(separatedQueue, separatedWrite);
+    await separatedPlugin.processQueue();
+    assert.equal(
+      (await responseFor(separatedQueue, separatedWrite.requestId)).status,
+      "applied",
+    );
+  } finally {
+    await separatedPlugin.releaseQueueOwnership();
+  }
 
   plugin.onunload();
   await new Promise((resolve) => setTimeout(resolve, 5));

@@ -22,6 +22,7 @@ import {
 } from "../src/adapters/reader-popup-prototype.ts";
 import { CompanionPendingError } from "../src/adapters/companion-queue.ts";
 import { installReaderMathStyles } from "../src/services/reader-math-styles.ts";
+import { bindReaderPreviewTextSelection } from "../src/services/reader-preview-selection.ts";
 
 for (const markup of [
   "<html><head></head><body></body></html>",
@@ -115,6 +116,51 @@ assert.match(
   popupStylesSource,
   /\.zob-reader-card-preview \.katex \.katex-mathml\s*\{[^}]*clip-path:\s*inset\(50%\)/,
   "Reader preview hides KaTeX's duplicate visual MathML while preserving its DOM for assistive technology",
+);
+assert.match(
+  popupStylesSource,
+  /\.zob-reader-card-preview\s*\{[^}]*user-select:\s*text\s*!important/,
+  "Reader inline preview explicitly allows native text selection",
+);
+assert.match(
+  popupStylesSource,
+  /\.zob-reader-card-preview\.preview-popup\s*\{[^}]*display:\s*block[^}]*max-width:\s*none[^}]*max-height:\s*none/,
+  "Zotero's selection marker does not impose its link-preview geometry",
+);
+assert.match(
+  popupStylesSource,
+  /createReaderPreviewZoomControls\(doc, preview\)/,
+  "the inline preview exposes profile-persisted font controls",
+);
+assert.match(
+  popupStylesSource,
+  /\.zob-reader-card-preview-zoom\s*\{[^}]*display:\s*flex\s*!important[^}]*flex-direction:\s*row\s*!important[^}]*align-items:\s*center\s*!important/,
+  "preview font controls share a centered horizontal toolbar row",
+);
+assert.match(
+  popupStylesSource,
+  /\.zob-reader-card-preview-zoom button\s*\{[^}]*display:\s*inline-flex\s*!important[^}]*align-items:\s*center\s*!important[^}]*justify-content:\s*center\s*!important/,
+  "plus and minus glyphs are centered in their button hit areas",
+);
+assert.match(
+  popupStylesSource,
+  /\.zob-reader-card-preview-zoom-value\s*\{[^}]*flex:\s*0 0 40px[^}]*font-variant-numeric:\s*tabular-nums/,
+  "the current preview zoom percentage has stable alignment",
+);
+assert.match(
+  popupStylesSource,
+  /initialReaderCardMode\(initial\.content\.markdown\)/,
+  "a saved card chooses its initial mode from user-note Markdown only",
+);
+assert.match(
+  popupStylesSource,
+  /previewScrollTop\?: number/,
+  "pending-to-saved handoff can restore preview reading position",
+);
+assert.match(
+  preferenceDefaults,
+  /pref\("readerPreviewFontPercent", 100\)/,
+  "old profiles use the existing 100 percent appearance by default",
 );
 assert.match(
   popupStylesSource,
@@ -242,8 +288,83 @@ try {
     if (event.target.closest("input, .label-popup")) return;
     deletedAnnotations++;
   };
+  const isReaderTextBox = (node) =>
+    (node.nodeName === "INPUT" && node.type === "text") ||
+    node.getAttribute("contenteditable") === "true";
+  let focusMoves = 0;
+  const zoteroFocusKeydown = (event) => {
+    if (
+      !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)
+    )
+      return;
+    if (
+      event.target.closest(
+        '[contenteditable], input[type="text"], .preview-popup',
+      )
+    )
+      return;
+    focusMoves++;
+    event.preventDefault();
+  };
   editorDocument.defaultView.addEventListener("keydown", zoteroKeydown, true);
+  editorDocument.defaultView.addEventListener(
+    "keydown",
+    zoteroFocusKeydown,
+    true,
+  );
   const removeTextEntryMarker = markReaderEditorAsTextEntry(editorHost);
+  assert.equal(textarea.getAttribute("contenteditable"), "true");
+  assert.equal(
+    isReaderTextBox(textarea),
+    true,
+    "Zotero's Reader KeyboardManager must classify the textarea as text entry",
+  );
+  const preview = editorDocument.createElement("div");
+  preview.className = "zob-reader-card-preview";
+  readerHost.append(preview);
+  const zoteroPointerDown = (event) => {
+    if (
+      event.target.closest(
+        'input, textarea, select, [contenteditable="true"], .annotation, .thumbnails-view, .outline-view, .error-bar, .reference-row, .preview-popup, .appearance-popup, #selector',
+      )
+    )
+      return;
+    event.preventDefault();
+  };
+  editorDocument.defaultView.addEventListener(
+    "pointerdown",
+    zoteroPointerDown,
+    true,
+  );
+  const removePreviewSelection = bindReaderPreviewTextSelection(preview);
+  assert.equal(preview.classList.contains("preview-popup"), true);
+  const previewPointerDown = new editorDocument.defaultView.Event(
+    "pointerdown",
+    { bubbles: true, cancelable: true },
+  );
+  preview.dispatchEvent(previewPointerDown);
+  assert.equal(
+    previewPointerDown.defaultPrevented,
+    false,
+    "Reader must preserve native pointer selection in the inline preview",
+  );
+  const outsidePointerDown = new editorDocument.defaultView.Event(
+    "pointerdown",
+    { bubbles: true, cancelable: true },
+  );
+  readerHost.dispatchEvent(outsidePointerDown);
+  assert.equal(
+    outsidePointerDown.defaultPrevented,
+    true,
+    "Reader pointer handling remains unchanged outside the preview",
+  );
+  removePreviewSelection();
+  assert.equal(preview.classList.contains("preview-popup"), false);
+  editorDocument.defaultView.removeEventListener(
+    "pointerdown",
+    zoteroPointerDown,
+    true,
+  );
   const createKeyEvent = (key) => {
     const event = new editorDocument.defaultView.Event("keydown", {
       bubbles: true,
@@ -262,6 +383,16 @@ try {
     0,
     "Zotero's earlier window-capture handler must recognize the editor as text entry",
   );
+  for (const key of ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"]) {
+    const event = createKeyEvent(key);
+    textarea.dispatchEvent(event);
+    assert.equal(
+      event.defaultPrevented,
+      false,
+      `${key} must reach the textarea`,
+    );
+  }
+  assert.equal(focusMoves, 0, "Reader must not move focus for textarea arrows");
   const characterKey = createKeyEvent("a");
   textarea.dispatchEvent(characterKey);
   const outsideEditor = editorDocument.createElement("textarea");
@@ -273,11 +404,25 @@ try {
     1,
     "delete keys outside the Bridge card retain normal Reader behavior",
   );
+  const outsideArrow = createKeyEvent("ArrowRight");
+  outsideEditor.dispatchEvent(outsideArrow);
+  assert.equal(
+    outsideArrow.defaultPrevented,
+    true,
+    "Reader arrow navigation remains active outside the Bridge editor",
+  );
+  assert.equal(focusMoves, 1);
   removeTextEntryMarker();
   assert.equal(editorHost.classList.contains("label-popup"), false);
+  assert.equal(textarea.hasAttribute("contenteditable"), false);
   editorDocument.defaultView.removeEventListener(
     "keydown",
     zoteroKeydown,
+    true,
+  );
+  editorDocument.defaultView.removeEventListener(
+    "keydown",
+    zoteroFocusKeydown,
     true,
   );
 } finally {

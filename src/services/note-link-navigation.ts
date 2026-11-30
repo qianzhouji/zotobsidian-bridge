@@ -37,10 +37,7 @@ export function bindNoteLinkNavigation(options: {
         return;
       }
       if (options.onNavigate) {
-        options.status.textContent = `Opening linked note: ${target}`;
         await options.onNavigate(target, options.sourcePath, anchor);
-        if (!disposed && current === sequence)
-          options.status.textContent = `Opened linked note: ${target}`;
         return;
       }
       client ??= (options.createClient ?? createZoteroNoteQueryClient)();

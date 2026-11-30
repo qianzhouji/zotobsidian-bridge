@@ -123,7 +123,8 @@ function makeChildWindow() {
     '<html><head></head><body><main id="desktop-card-window" data-ready="true" data-mounted="false"><div id="card-host"></div><div id="window-state">Window ready; waiting for card content...</div></main></body></html>',
   );
   window.closed = false;
-  window.focus = () => {};
+  window.__focusCount = 0;
+  window.focus = () => window.__focusCount++;
   window.createdImageURLs = [];
   window.revokedImageURLs = [];
   Object.defineProperty(window, "URL", {
@@ -250,6 +251,11 @@ assert.equal(
   true,
 );
 assert.equal(surface.bindPath("Mathematics/Bayes.md", "card-one"), true);
+const bringToFrontButton = owner.querySelector(
+  '[aria-label="Bring linked knowledge cards to front"]',
+);
+assert.ok(bringToFrontButton);
+assert.equal(bringToFrontButton.hidden, false);
 await surface.whenMounted("card-one");
 await delay(20);
 assert.ok(surface.performanceSnapshot.frames > 0);
@@ -264,6 +270,10 @@ assert.equal(
   "geometry metrics expose workload counts without note content",
 );
 const firstWindow = openedWindows[0].window;
+firstWindow.screenX = 128;
+firstWindow.screenY = 96;
+firstWindow.outerWidth = 480;
+firstWindow.outerHeight = 420;
 const firstMirror = firstWindow.document
   .getElementById("card-host")
   .querySelector(".zob-knowledge-card");
@@ -308,12 +318,17 @@ assert.equal(
   "blob:desktop-1",
 );
 assert.equal(firstWindow.createdImageURLs.length, 1);
-assert.equal(
-  owner.querySelector(
-    '[aria-label="Arrange or recover linked knowledge-card windows"]',
-  ),
-  null,
-  "the root card does not expose a window-arrangement control",
+bringToFrontButton.click();
+assert.equal(firstWindow.__focusCount, 1);
+assert.deepEqual(
+  [
+    firstWindow.screenX,
+    firstWindow.screenY,
+    firstWindow.outerWidth,
+    firstWindow.outerHeight,
+  ],
+  [128, 96, 480, 420],
+  "the root action raises the native card without changing its geometry",
 );
 setMarkdownPreviewResources(
   body,
@@ -371,6 +386,7 @@ assert.deepEqual(
   "replacement and close revoke child-window-owned image URLs",
 );
 assert.equal(surface.cardCount, 0);
+assert.equal(bringToFrontButton.hidden, true);
 assert.equal(
   registration.registry.countOwner(
     registration.profileInstanceId,
@@ -395,6 +411,7 @@ assert.equal(
   true,
 );
 assert.equal(surface.bindPath("Physics/Motion.md", "card-two"), true);
+assert.equal(bringToFrontButton.hidden, false);
 await surface.whenMounted("card-two");
 const secondWindow = openedWindows[1].window;
 const closeShortcut = new secondWindow.Event("keydown", {
@@ -413,6 +430,7 @@ assert.equal(closeShortcut.defaultPrevented, true);
 assert.equal(secondWindow.closed, true);
 assert.deepEqual(closedKeys, ["card-one", "card-two"]);
 assert.equal(surface.cardCount, 0);
+assert.equal(bringToFrontButton.hidden, true);
 
 const delayedWindow = makeChildWindow();
 delayedWindow.location = { href: "about:blank" };
@@ -511,6 +529,7 @@ await surface.whenMounted("card-fallback");
 assert.equal(fallbackPanel.isConnected, true);
 assert.equal(fallbackPanel.ownerDocument, rootWindow.document);
 assert.equal(fallbackPanel.dataset.desktopWindowFallback, "true");
+assert.equal(bringToFrontButton.hidden, true);
 surface.removePanel("card-fallback");
 assert.equal(surface.cardCount, 0);
 assert.equal(

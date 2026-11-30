@@ -42,6 +42,12 @@ import {
   createReaderCardMarkdownTextarea,
   markReaderEditorAsTextEntry,
 } from "./reader-card-editor.ts";
+import {
+  initialReaderCardMode,
+  type ReaderCardMode,
+} from "../core/reader-preview.ts";
+import { createReaderPreviewZoomControls } from "./reader-preview-controls.ts";
+import { bindReaderPreviewTextSelection } from "./reader-preview-selection.ts";
 
 export interface MountedPendingReaderCardPopup extends MountedReaderCardPopup {
   complete(reference: AnnotationCardReference): Promise<MountedReaderCardPopup>;
@@ -49,6 +55,7 @@ export interface MountedPendingReaderCardPopup extends MountedReaderCardPopup {
 }
 
 export type OpenPendingMarkdownEditor = typeof openPendingMarkdownEditor;
+type MountReaderCardPopup = typeof mountReaderCardPopup;
 
 export async function mountPendingReaderCardPopup(
   doc: Document,
@@ -56,6 +63,7 @@ export async function mountPendingReaderCardPopup(
   sourceID: string,
   retry: () => void,
   openEditor: OpenPendingMarkdownEditor = openPendingMarkdownEditor,
+  mountCard: MountReaderCardPopup = mountReaderCardPopup,
 ): Promise<MountedPendingReaderCardPopup> {
   installReaderCardStyles(doc);
   const vaultPath = getVaultPath();
@@ -73,6 +81,9 @@ export async function mountPendingReaderCardPopup(
   let creationError = "";
   let expandedEditor: PendingMarkdownEditorController | null = null;
   let openingExpandedEditor = false;
+  let compositionActive = false;
+  let compositionWaiter: (() => void) | null = null;
+  let currentMode = initialReaderCardMode(content.markdown);
 
   const root = doc.createElement("section");
   root.className = "zob-reader-popup-prototype zob-reader-card";
@@ -171,11 +182,11 @@ export async function mountPendingReaderCardPopup(
   const edit = doc.createElement("button");
   edit.type = "button";
   edit.textContent = getString("reader-card-edit");
-  edit.setAttribute("aria-pressed", "true");
+  edit.setAttribute("aria-pressed", String(currentMode === "edit"));
   const showPreview = doc.createElement("button");
   showPreview.type = "button";
   showPreview.textContent = getString("reader-card-preview");
-  showPreview.setAttribute("aria-pressed", "false");
+  showPreview.setAttribute("aria-pressed", String(currentMode === "preview"));
   modes.append(edit, showPreview);
 
   const body = doc.createElement("div");
@@ -189,8 +200,12 @@ export async function mountPendingReaderCardPopup(
   const removeTextEntryMarker = markReaderEditorAsTextEntry(editorHost);
   const preview = doc.createElement("div");
   preview.className = "zob-reader-card-preview markdown-body";
-  preview.hidden = true;
+  preview.hidden = currentMode !== "preview";
+  editorHost.hidden = currentMode === "preview";
   body.append(editorHost, preview);
+  const previewZoom = createReaderPreviewZoomControls(doc, preview);
+  previewZoom.setVisible(currentMode === "preview");
+  modes.append(previewZoom.element);
 
   const context = doc.createElement("details");
   context.className = "zob-reader-card-context";
@@ -285,51 +300,69 @@ export async function mountPendingReaderCardPopup(
     knowledgeCard.refreshRelations();
     void persist();
   });
+  editor.addEventListener("compositionstart", () => {
+    compositionActive = true;
+  });
+  editor.addEventListener("compositionend", () => {
+    compositionActive = false;
+    content = { ...content, markdown: editor.value };
+    knowledgeCard.refreshRelations();
+    void persist();
+    compositionWaiter?.();
+    compositionWaiter = null;
+  });
   editor.addEventListener("blur", () => {
     if (disposed || !changed) return;
     void flushPendingCardDraft(vaultPath, sourceID);
   });
 
-  const renderPreview = () => {
+  const renderPreview = async (restoreScrollTop?: number): Promise<void> => {
     const generation = ++rendering;
-    void renderCardMarkdown(
-      editor.value,
-      { vaultPath, relativePath: "pending.md" },
-      doc,
-      async () => {
-        throw new Error("Local images are available after card creation.");
-      },
-    ).then(
-      (result) => {
-        if (disposed || generation !== rendering) {
-          result.dispose();
-          return;
-        }
-        previewCleanup?.();
-        previewCleanup = result.dispose;
-        setMarkdownPreviewHTML(preview, result.html);
-        knowledgeCard.refreshRelations();
-      },
-      (error: unknown) => {
-        if (!disposed && generation === rendering)
-          preview.textContent = String(error);
-      },
-    );
+    try {
+      const result = await renderCardMarkdown(
+        editor.value,
+        { vaultPath, relativePath: "pending.md" },
+        doc,
+        async () => {
+          throw new Error("Local images are available after card creation.");
+        },
+      );
+      if (disposed || generation !== rendering) {
+        result.dispose();
+        return;
+      }
+      previewCleanup?.();
+      previewCleanup = result.dispose;
+      setMarkdownPreviewHTML(preview, result.html);
+      if (restoreScrollTop !== undefined) {
+        preview.scrollTop = Math.max(0, restoreScrollTop);
+        doc.defaultView?.requestAnimationFrame?.(() => {
+          if (!disposed && root.isConnected)
+            preview.scrollTop = Math.max(0, restoreScrollTop);
+        });
+      }
+      knowledgeCard.refreshRelations();
+    } catch (error) {
+      if (!disposed && generation === rendering)
+        preview.textContent = String(error);
+    }
   };
-  edit.addEventListener("click", () => {
-    editorHost.hidden = false;
-    preview.hidden = true;
-    edit.setAttribute("aria-pressed", "true");
-    showPreview.setAttribute("aria-pressed", "false");
-    editor.focus();
-  });
-  showPreview.addEventListener("click", () => {
-    editorHost.hidden = true;
-    preview.hidden = false;
-    edit.setAttribute("aria-pressed", "false");
-    showPreview.setAttribute("aria-pressed", "true");
-    renderPreview();
-  });
+  const setMode = (mode: ReaderCardMode, focusEditor = true) => {
+    currentMode = mode;
+    const editing = mode === "edit";
+    editorHost.hidden = !editing;
+    preview.hidden = editing;
+    previewZoom.setVisible(!editing);
+    edit.setAttribute("aria-pressed", String(editing));
+    showPreview.setAttribute("aria-pressed", String(!editing));
+    if (editing && focusEditor) editor.focus();
+    else if (!editing) void renderPreview();
+  };
+  edit.addEventListener("click", () => setMode("edit"));
+  showPreview.addEventListener("click", () => setMode("preview"));
+  const disposePreviewSelection = bindReaderPreviewTextSelection(preview);
+
+  if (currentMode === "preview") await renderPreview();
 
   return {
     element: root,
@@ -350,9 +383,29 @@ export async function mountPendingReaderCardPopup(
           "Pending card identity changed; the draft was preserved.",
         );
       }
-      const expandedWasOpen = await flushPendingMarkdownEditor(sourceID);
+      if (compositionActive) {
+        await new Promise<void>((resolve) => {
+          compositionWaiter = resolve;
+        });
+        if (disposed) {
+          throw new Error(
+            "Pending popup closed; the local draft was preserved.",
+          );
+        }
+      }
+      const handoffMode = currentMode;
+      const handoffScrollTop = preview.scrollTop;
+      const wasEditorFocused = doc.activeElement === editor;
+      const editorSelection = {
+        start: editor.selectionStart ?? 0,
+        end: editor.selectionEnd ?? editor.selectionStart ?? 0,
+        direction: editor.selectionDirection ?? "none",
+      };
       editor.readOnly = true;
+      edit.disabled = true;
+      showPreview.disabled = true;
       try {
+        const expandedWasOpen = await flushPendingMarkdownEditor(sourceID);
         const latestDraft = expandedWasOpen
           ? await readPendingCardDraft(vaultPath, sourceID)
           : null;
@@ -365,11 +418,17 @@ export async function mountPendingReaderCardPopup(
         }
         await flushPendingCardDraft(vaultPath, sourceID);
         const staged = await stagePendingCardDraft(reference);
-        const mounted = await mountReaderCardPopup(
+        const mounted = await mountCard(
           doc,
           annotation,
           reference,
           staged?.content,
+          {
+            initialMode: handoffMode,
+            previewScrollTop: handoffScrollTop,
+            editorSelection,
+            focusEditor: wasEditorFocused,
+          },
         );
         handedOff = true;
         let promotionFailed = false;
@@ -393,7 +452,11 @@ export async function mountPendingReaderCardPopup(
         }
         return mounted;
       } finally {
-        if (!handedOff) editor.readOnly = false;
+        if (!handedOff) {
+          editor.readOnly = false;
+          edit.disabled = false;
+          showPreview.disabled = false;
+        }
       }
     },
     async prepareForModeChange() {
@@ -424,8 +487,12 @@ export async function mountPendingReaderCardPopup(
         );
       }
       disposed = true;
+      compositionWaiter?.();
+      compositionWaiter = null;
       disposeCompletion();
       disposeLinks();
+      disposePreviewSelection();
+      previewZoom.dispose();
       knowledgeCard.dispose();
       rendering++;
       previewCleanup?.();

@@ -114,7 +114,7 @@ export function buildPendingEditorCardMarkdown(
       bridge_source_id: reference.sourceID,
       note_title: content.title || null,
     },
-    `## My notes\n\n${content.markdown}${content.markdown ? "\n\n" : ""}${source}`,
+    `${source}\n## My notes\n\n${content.markdown}`,
   );
 }
 

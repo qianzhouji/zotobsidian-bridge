@@ -1,6 +1,7 @@
 import {
   parseMarkdownFrontmatter,
   readFrontmatterValue,
+  splitBridgeMetadata,
   updateAnnotationCardMetadata,
 } from "./markdown.ts";
 
@@ -67,8 +68,9 @@ function locateNotesSection(
 
 export function readUserNoteContent(markdown: string): UserNoteContent {
   const parsed = parseMarkdownFrontmatter(markdown);
-  const markers = locateSourceMarkers(parsed.body);
-  const lines = parsed.body.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const { body } = splitBridgeMetadata(parsed.body);
+  const markers = locateSourceMarkers(body);
+  const lines = body.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const section = locateNotesSection(lines, markers);
   let userMarkdown = lines
     .slice(
@@ -76,9 +78,33 @@ export function readUserNoteContent(markdown: string): UserNoteContent {
       section.beforeSource ? markers.start : lines.length,
     )
     .join("");
-  if (userMarkdown.startsWith("\n")) userMarkdown = userMarkdown.slice(1);
-  if (section.beforeSource && userMarkdown.endsWith("\n\n")) {
-    userMarkdown = userMarkdown.slice(0, -2);
+  if (userMarkdown.startsWith("\r\n")) userMarkdown = userMarkdown.slice(2);
+  else if (userMarkdown.startsWith("\n")) userMarkdown = userMarkdown.slice(1);
+  if (section.beforeSource) {
+    if (userMarkdown.endsWith("\r\n\r\n")) {
+      userMarkdown = userMarkdown.slice(0, -4);
+    } else if (userMarkdown.endsWith("\n\n")) {
+      userMarkdown = userMarkdown.slice(0, -2);
+    }
+  }
+  if (section.beforeSource) {
+    // Recover notes written below the source by older notes-first cards.
+    const tail = lines
+      .slice(markers.end + 1)
+      .join("")
+      .replace(/^(?:\r?\n)+/, "");
+    if (tail.trim()) {
+      if (!userMarkdown.trim()) {
+        userMarkdown = tail;
+      } else {
+        const separator = userMarkdown.endsWith("\n\n")
+          ? ""
+          : userMarkdown.endsWith("\n")
+            ? "\n"
+            : "\n\n";
+        userMarkdown += separator + tail;
+      }
+    }
   }
   const title = readFrontmatterValue(markdown, "note_title");
   return {
@@ -102,21 +128,28 @@ export function replaceUserNoteContent(
   content: UserNoteContent,
 ): string {
   const parsed = parseMarkdownFrontmatter(markdown);
-  const markers = locateSourceMarkers(parsed.body);
-  const lines = parsed.body.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  const { body: withoutMetadata, block } = splitBridgeMetadata(parsed.body);
+  const markers = locateSourceMarkers(withoutMetadata);
+  const lines = withoutMetadata.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const section = locateNotesSection(lines, markers);
-  const noteSection = `${notesHeading}\n\n${content.markdown}${content.markdown ? "\n\n" : ""}`;
-  const body = section.beforeSource
-    ? `${lines.slice(0, section.headingLine).join("")}${noteSection}${lines.slice(markers.start).join("")}`
-    : `${lines.slice(0, markers.start).join("")}${noteSection}${lines.slice(markers.start, section.headingLine).join("")}`;
-  const withUpdatedBody = `---\n${parsed.document.toString({ lineWidth: 0 })}---${body}`;
+  const prefixEnd = section.beforeSource ? section.headingLine : markers.start;
+  const prefix = lines.slice(0, prefixEnd).join("");
+  const sourceBlock = lines.slice(markers.start, markers.end + 1).join("");
+  const sourceContext = section.beforeSource
+    ? ""
+    : lines.slice(markers.end + 1, section.headingLine).join("");
+  const sourceArea = `${prefix}${sourceBlock}${block ? `${block}\n` : ""}${sourceContext}`;
+  const normalizedSourceArea = sourceArea.replace(/(?:\r?\n)+$/, "");
+  const notesSection = `${notesHeading}\n\n${content.markdown}`;
+  const restoredBody = `${normalizedSourceArea}\n\n${notesSection}`;
+  const withUpdatedBody = `---\n${parsed.document.toString({ lineWidth: 0 })}---${restoredBody}`;
   if (readFrontmatterValue(markdown, "type") === "zotero-annotation") {
     return updateAnnotationCardMetadata(withUpdatedBody, {
       note_title: content.title.trim() || null,
     });
   }
   parsed.document.set("note_title", content.title.trim() || null);
-  return `---\n${parsed.document.toString({ lineWidth: 0 })}---${body}`;
+  return `---\n${parsed.document.toString({ lineWidth: 0 })}---${restoredBody}`;
 }
 
 export function sameUserNoteContent(

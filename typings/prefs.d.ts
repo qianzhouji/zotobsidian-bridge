@@ -11,6 +11,7 @@ declare namespace _ZoteroTypes {
       "outputFolder": string;
       "writerMode": string;
       "readerMode": string;
+      "readerPreviewFontPercent": number;
       "desktopKnowledgeCards": boolean;
       "inlineKnowledgeCardLines": boolean;
       "desktopKnowledgeCardLines": boolean;

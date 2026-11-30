@@ -49,15 +49,25 @@ function rememberRequestOutcome(
   }
 }
 
-function queueDirectory(): string {
+export function configuredCompanionQueuePath(): string | null {
   const value = Zotero.Prefs.get(`${prefPrefix}.companionQueuePath`, true);
   const path = typeof value === "string" ? value.trim() : "";
-  if (!path || !PathUtils.isAbsolute(path)) {
+  if (!path) return null;
+  if (!PathUtils.isAbsolute(path)) {
     throw new Error(
       "Set the absolute companion queue folder in Zotero settings.",
     );
   }
   return PathUtils.normalize(path);
+}
+
+function queueDirectory(): string {
+  const path = configuredCompanionQueuePath();
+  if (!path)
+    throw new Error(
+      "Set the absolute companion queue folder in Zotero settings.",
+    );
+  return path;
 }
 
 export async function getCompanionRequestOutcome(
@@ -412,13 +422,26 @@ export async function submitCompanionResource(input: {
 }
 
 export async function hasPendingCompanionRequests(): Promise<boolean> {
-  const requestDirectory = PathUtils.join(queueDirectory(), "requests");
-  const requests = await IOUtils.getChildren(requestDirectory, {
-    ignoreAbsent: true,
-  });
-  return requests.some((requestPath) =>
-    /^[0-9a-f-]{36}\.json$/i.test(PathUtils.split(requestPath).at(-1) || ""),
-  );
+  const root = queueDirectory();
+  for (const parts of [
+    ["requests"],
+    ["navigation", "requests"],
+    ["navigation", "responses"],
+    ["navigation", "acks"],
+  ]) {
+    const requests = await IOUtils.getChildren(PathUtils.join(root, ...parts), {
+      ignoreAbsent: true,
+    });
+    if (
+      requests.some((requestPath) =>
+        /^[0-9a-f-]{36}\.json$/i.test(
+          PathUtils.split(requestPath).at(-1) || "",
+        ),
+      )
+    )
+      return true;
+  }
+  return false;
 }
 
 export async function hasPendingCompanionRequest(

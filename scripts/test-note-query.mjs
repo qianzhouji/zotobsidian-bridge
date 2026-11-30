@@ -179,6 +179,41 @@ try {
     files.set(name, file(name));
   }
   await service.start();
+  await fs.mkdir(path.join(vault, "Old"));
+  await fs.mkdir(path.join(vault, "New"));
+  await fs.writeFile(path.join(vault, "Old/Child.md"), "# Child\n");
+  const oldChild = file("Old/Child.md");
+  files.set(oldChild.path, oldChild);
+  service.update(oldChild);
+  await fs.rename(
+    path.join(vault, "Old/Child.md"),
+    path.join(vault, "New/Child.md"),
+  );
+  files.delete(oldChild.path);
+  const movedChild = file("New/Child.md");
+  files.set(movedChild.path, movedChild);
+  service.removeTree("Old");
+  service.update(movedChild);
+  const movedResolution = await service.handle(
+    request("resolve-link", {
+      linkpath: "New/Child",
+      sourcePath: "Root.md",
+    }),
+  );
+  assert.equal(movedResolution.status, "ok");
+  assert.equal(movedResolution.result.path, "New/Child.md");
+  assert.equal(
+    (
+      await service.handle(
+        request("resolve-link", {
+          linkpath: "Old/Child",
+          sourcePath: "Root.md",
+        }),
+      )
+    ).status,
+    "not-found",
+    "folder rename evicts old descendant paths from the note index",
+  );
   const HostAbortController = globalThis.AbortController;
   const sandboxClient = new NoteQueryClient(
     transport,

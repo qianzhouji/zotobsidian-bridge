@@ -27,6 +27,10 @@ import {
 } from "./image-assets.ts";
 import { updateCardSourceContent } from "./card-updater.ts";
 import {
+  literatureOutputFolder,
+  resolvePaperLocation,
+} from "./annotation-card-path.ts";
+import {
   enqueueCardOperation,
   getExistingCard,
   getIndexPath,
@@ -164,10 +168,10 @@ export async function snapshotNativeNote(
   };
 }
 
-function relativeNotePath(
+async function relativeNotePath(
   outputFolder: string,
   snapshot: NativeNoteSnapshot,
-): string {
+): Promise<string> {
   const libraryKey = safePathSegment(
     libraryIdentityKey(snapshot.identity).replace(":", "-"),
     "library",
@@ -175,10 +179,15 @@ function relativeNotePath(
   const itemKey = safePathSegment(snapshot.noteKey, "note");
   const fileName = `${safePathSegment(snapshot.title, "Untitled note")} (${itemKey}).md`;
   if (!snapshot.parentKey) {
-    return `${outputFolder}/Standalone Notes (${libraryKey})/${fileName}`;
+    const root = await literatureOutputFolder(getVaultPath(), outputFolder);
+    return `${root}/Standalone Notes (${libraryKey})/${fileName}`;
   }
-  const parentFolder = `${safePathSegment(snapshot.parentTitle || "Untitled item", "Untitled item")} (${libraryKey}-${safePathSegment(snapshot.parentKey, "item")})`;
-  return `${outputFolder}/${parentFolder}/Notes/${fileName}`;
+  const location = await resolvePaperLocation(getVaultPath(), outputFolder, {
+    identity: snapshot.identity,
+    key: snapshot.parentKey,
+    title: snapshot.parentTitle || "Untitled item",
+  });
+  return `${location.directory}/Notes/${fileName}`;
 }
 
 function buildNativeNoteMarkdown(
@@ -240,10 +249,10 @@ async function createOrUpdateNativeNoteCard(
   }
 
   await ensureVaultDirectory(rootPath, outputFolder);
-  let relativePath = relativeNotePath(outputFolder, snapshot);
+  let relativePath = await relativeNotePath(outputFolder, snapshot);
   const cardID = crypto.randomUUID();
   snapshot = await snapshotNativeNote(note, { relativePath, cardID });
-  relativePath = relativeNotePath(outputFolder, snapshot);
+  relativePath = await relativeNotePath(outputFolder, snapshot);
   await ensureVaultDirectory(
     rootPath,
     relativePath.split("/").slice(0, -1).join("/"),

@@ -349,6 +349,18 @@ export class DesktopCardWindowGroup {
     }
   }
 
+  bringAllToFront(): void {
+    if (this.disposed) return;
+    for (const entry of this.windows.values()) {
+      if (entry.window.closed) continue;
+      try {
+        entry.window.focus();
+      } catch {
+        // One stale window must not prevent the rest of the group being raised.
+      }
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

@@ -10,6 +10,7 @@ import {
   hasSameMarkdownExceptUpdatedAt,
   parseMarkdownFrontmatter,
   readFrontmatterValue,
+  replaceSourceBlock,
   updateAnnotationCardMetadata,
 } from "../src/core/markdown.ts";
 import {
@@ -42,7 +43,7 @@ const newCard = createMarkdownWithHiddenMetadata(
     zotero_annotation_key: "ANN001",
     zotero_page_index: 0,
   },
-  `## My notes\n\nPersonal note\n\n${sourceBlock.trimStart()}`,
+  `${sourceBlock.trimStart()}\n## My notes\n\nPersonal note`,
 );
 const newFrontmatter = parseMarkdownFrontmatter(newCard).document.toJS();
 assert.deepEqual(Object.keys(newFrontmatter), ["paper_title"]);
@@ -55,17 +56,96 @@ assert.equal(
   "Example paper",
 );
 assert.ok(
-  parseMarkdownFrontmatter(newCard).body.indexOf("## My notes") <
+  parseMarkdownFrontmatter(newCard).body.indexOf("## My notes") >
     parseMarkdownFrontmatter(newCard).body.indexOf(
       "<!-- zotero-obsidian-bridge:source:start -->",
     ),
-  "new cards show My notes before the Zotero source section",
+  "new cards place the Zotero source section before My notes",
 );
 assert.deepEqual(readUserNoteContent(newCard), {
   title: "",
   markdown: "Personal note",
 });
 assert.match(readSourceMarkdown(newCard), /Excerpt/);
+const emptyCard = replaceUserNoteContent(newCard, { title: "", markdown: "" });
+
+// Legacy notes-first cards may have Obsidian-authored text appended after the
+// managed source/metadata. Recover it and normalize on the next save.
+const appendedNote =
+  "## Written in Obsidian\n\n中文正文 with $x^2$ and [[Bayes]].\n";
+const legacyNotesFirstCard = createMarkdownWithHiddenMetadata(
+  { paper_title: "Example paper" },
+  {
+    type: "zotero-annotation",
+    bridge_schema: 1,
+    bridge_card_id: cardId,
+    bridge_source_id: sourceId,
+    zotero_annotation_key: "ANN001",
+    note_title: null,
+  },
+  `## My notes\n\nPersonal note\n\n${sourceBlock.trimStart()}`,
+);
+const appendedCard = `${legacyNotesFirstCard}\n${appendedNote}`;
+const appendedContent = {
+  title: "",
+  markdown: `Personal note\n\n${appendedNote}`,
+};
+assert.deepEqual(readUserNoteContent(appendedCard), appendedContent);
+const emptyLegacyCard = createMarkdownWithHiddenMetadata(
+  { paper_title: "Example paper" },
+  {
+    type: "zotero-annotation",
+    bridge_schema: 1,
+    bridge_card_id: cardId,
+    bridge_source_id: sourceId,
+    zotero_annotation_key: "ANN001",
+    note_title: null,
+  },
+  `## My notes\n\n${sourceBlock.trimStart()}`,
+);
+const tailOnlyCard = `${emptyLegacyCard}\n${appendedNote}`;
+assert.equal(readUserNoteContent(tailOnlyCard).markdown, appendedNote);
+for (const original of [appendedCard, tailOnlyCard]) {
+  const originalContent = readUserNoteContent(original);
+  const reordered = replaceUserNoteContent(original, originalContent);
+  assert.deepEqual(readUserNoteContent(reordered), originalContent);
+  assert.equal(readSourceMarkdown(reordered), readSourceMarkdown(original));
+  assert.equal(readFrontmatterValue(reordered, "bridge_card_id"), cardId);
+  assert.equal(reordered.split(appendedNote).length - 1, 1);
+  assert.equal(
+    reordered,
+    replaceUserNoteContent(reordered, readUserNoteContent(reordered)),
+    "normalization is idempotent and never duplicates appended notes",
+  );
+  const replacement = { title: "New title", markdown: "Edited in Zotero.\n" };
+  const saved = replaceUserNoteContent(original, replacement);
+  assert.deepEqual(readUserNoteContent(saved), replacement);
+  assert.doesNotMatch(saved, /Written in Obsidian/);
+  assert.equal(readSourceMarkdown(saved), readSourceMarkdown(original));
+  assert.equal(readFrontmatterValue(saved, "bridge_card_id"), cardId);
+  const refreshed = updateAnnotationCardMetadata(
+    replaceSourceBlock(original, sourceBlock.replace("Excerpt", "New excerpt")),
+    { bridge_updated_at: "2026-11-23T10:00:00.000Z" },
+  );
+  assert.deepEqual(readUserNoteContent(refreshed), originalContent);
+  const cleared = replaceUserNoteContent(original, { title: "", markdown: "" });
+  assert.equal(readUserNoteContent(cleared).markdown, "");
+  assert.doesNotMatch(cleared, /Written in Obsidian/);
+}
+const legacySourceRefresh = replaceUserNoteContent(
+  replaceSourceBlock(
+    appendedCard,
+    sourceBlock.replace("Excerpt", "Refreshed excerpt"),
+  ),
+  readUserNoteContent(appendedCard),
+);
+assert.deepEqual(readUserNoteContent(legacySourceRefresh), appendedContent);
+assert.match(readSourceMarkdown(legacySourceRefresh), /Refreshed excerpt/);
+assert.ok(
+  legacySourceRefresh.indexOf("<!-- zotero-obsidian-bridge:source:start -->") <
+    legacySourceRefresh.indexOf("## My notes"),
+  "refreshing a legacy card normalizes source before notes",
+);
 const metadataPayload = newCard.match(
   /<span data-zotero-obsidian-bridge="metadata" data-payload="([A-Za-z0-9+/=]+)"><\/span>/,
 );
@@ -147,6 +227,45 @@ assert.equal(
 );
 assert.match(priorHiddenMigrated, /## My notes\nKeep v3 content\./);
 
+const metadataVariants = [
+  metadataPayload[0],
+  priorHiddenBlock,
+  `<!-- zotero-obsidian-bridge:metadata:start -->\n${metadataPayload[1]}\n<!-- zotero-obsidian-bridge:metadata:end -->`,
+  `<!-- zotero-obsidian-bridge:metadata:start\n${metadataPayload[1]}\nzotero-obsidian-bridge:metadata:end -->`,
+];
+for (const block of metadataVariants) {
+  for (const userFirst of [true, false]) {
+    const body = userFirst
+      ? `## My notes\n\n${sourceBlock.trimStart()}${block}\n${appendedNote}`
+      : `${sourceBlock}${block}\n## My notes\n\n${appendedNote}`;
+    const original = createMarkdownWithFrontmatter(
+      { paper_title: "Paper" },
+      body,
+    );
+    const content = readUserNoteContent(original);
+    assert.equal(content.markdown, appendedNote);
+    const saved = replaceUserNoteContent(original, content);
+    assert.deepEqual(readUserNoteContent(saved), content);
+    assert.equal(readFrontmatterValue(saved, "bridge_card_id"), cardId);
+    assert.doesNotMatch(content.markdown, /data-payload|metadata:start/);
+  }
+}
+const crlfCard = tailOnlyCard.replaceAll("\n", "\r\n");
+assert.equal(
+  readUserNoteContent(newCard.replaceAll("\n", "\r\n")).markdown,
+  "Personal note",
+);
+assert.equal(
+  readUserNoteContent(crlfCard).markdown,
+  appendedNote.replaceAll("\n", "\r\n"),
+);
+const fencedMetadataNote = `\`\`\`html\n${metadataPayload[0]}\n\`\`\`\n`;
+assert.equal(
+  readUserNoteContent(`${emptyCard}${fencedMetadataNote}`).markdown,
+  fencedMetadataNote,
+  "metadata examples in code fences remain user-owned content",
+);
+
 const fencedMarkers = createMarkdownWithFrontmatter(
   { paper_title: "Example paper" },
   `\n\`\`\`html\n<!-- zotero-obsidian-bridge:metadata:start -->\n${Buffer.from(JSON.stringify(transitionMetadata)).toString("base64")}\n<!-- zotero-obsidian-bridge:metadata:end -->\n\`\`\`\n\n## My notes\nFence stays user content.\n`,
@@ -179,9 +298,9 @@ assert.deepEqual(
 assert.equal(readFrontmatterValue(edited, "note_title"), "My short title");
 assert.match(edited, /## My notes\n\nEdited body/);
 assert.ok(
-  edited.indexOf("## My notes") <
+  edited.indexOf("## My notes") >
     edited.indexOf("<!-- zotero-obsidian-bridge:source:start -->"),
-  "editing preserves the notes-first order",
+  "editing normalizes to source-first order",
 );
 
 const oldOrderCard = createMarkdownWithHiddenMetadata(
@@ -200,9 +319,9 @@ const oldContent = readUserNoteContent(oldOrderCard);
 assert.equal(oldContent.markdown, "My preserved note.\n");
 const migratedOrder = replaceUserNoteContent(oldOrderCard, oldContent);
 assert.ok(
-  migratedOrder.indexOf("## My notes") <
+  migratedOrder.indexOf("## My notes") >
     migratedOrder.indexOf("### Zotero comment"),
-  "editing an older source-first card migrates it to notes-first",
+  "source context remains ahead of My notes",
 );
 assert.deepEqual(readUserNoteContent(migratedOrder), oldContent);
 assert.match(migratedOrder, /Old Zotero comment\./);

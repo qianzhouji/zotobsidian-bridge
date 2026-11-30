@@ -44,15 +44,22 @@ import type { FluentMessageId } from "../../typings/i10n.ts";
 import { getString } from "../utils/locale.ts";
 import {
   getOutputFolder,
+  getLibraryIdentity,
   getVaultPath,
   openCard,
   validateVault,
 } from "./annotation-card.ts";
+import { libraryIdentityKey } from "../core/models.ts";
+import {
+  collectionLibraryOptions,
+  readCollectionNavigationScope,
+} from "../core/collection-scope.ts";
 import {
   prepareReaderPopupModeChange,
   type ReaderPopupModePreparation,
 } from "../adapters/reader-popup-prototype.ts";
 import { showDesktopOverlayPassthroughProbe } from "../adapters/xul-desktop-edge-overlay.ts";
+import { refreshCollectionNavigation } from "./collection-navigation.ts";
 
 const preferenceRoot = "extensions.zotero.zoteroobsidianbridge";
 const companionStatusFilename = "bridge-status.json";
@@ -68,6 +75,14 @@ const syncStateMessages = {
 let writerTransitionActive = false;
 let writerTransitionSource: "direct" | "companion" | null = null;
 let readerModeTransitionActive = false;
+const collectionScopeBindings = new WeakMap<
+  HTMLButtonElement,
+  {
+    selectedOnly: HTMLInputElement;
+    onChange: (event: Event) => void;
+    onClick: (event: Event) => void;
+  }
+>();
 
 function absoluteQueuePath(): string {
   const value = Zotero.Prefs.get(`${preferenceRoot}.companionQueuePath`, true);
@@ -810,10 +825,158 @@ export function bindBridgePreferences(window: Window): void {
   exportDiagnosticsButton?.addEventListener("click", () =>
     exportDiagnostics(window),
   );
+  const collectionsRefresh = window.document.getElementById(
+    "zotero-prefpane-zoteroobsidianbridge-collectionsRefresh",
+  ) as HTMLButtonElement | null;
+  const collectionsStatus = window.document.getElementById(
+    "zotero-prefpane-zoteroobsidianbridge-collectionsStatus",
+  );
+  collectionsRefresh?.addEventListener("click", () => {
+    collectionsRefresh.disabled = true;
+    if (collectionsStatus)
+      collectionsStatus.textContent = "Refreshing collection navigation…";
+    void refreshCollectionNavigation()
+      .then((result) => {
+        if (collectionsStatus)
+          collectionsStatus.textContent = getString(
+            "pref-collections-result" as FluentMessageId,
+            { args: result },
+          );
+      })
+      .catch((error) => {
+        if (collectionsStatus) collectionsStatus.textContent = String(error);
+      })
+      .finally(() => {
+        collectionsRefresh.disabled = false;
+      });
+  });
 
+  bindCollectionNavigationScopePreferences(window);
   bindAutoEnrollmentPreferences(window, root);
   updatePreview();
   void updateSyncStatus();
+}
+
+function bindCollectionNavigationScopePreferences(window: Window): void {
+  const byID = <T extends HTMLElement>(suffix: string) =>
+    window.document.getElementById(
+      `zotero-prefpane-zoteroobsidianbridge-${suffix}`,
+    ) as T | null;
+  const selectedOnly = byID<HTMLInputElement>("collectionsScopeSelectedOnly");
+  const libraries = byID<HTMLSelectElement>("collectionsScopeLibraries");
+  const save = byID<HTMLButtonElement>("collectionsScopeSave");
+  const status = byID<HTMLElement>("collectionsScopeStatus");
+  if (!selectedOnly || !libraries || !save || !status) return;
+
+  const preference = `${preferenceRoot}.collectionNavigationScope`;
+  let scope: ReturnType<typeof readCollectionNavigationScope>;
+  try {
+    scope = readCollectionNavigationScope(Zotero.Prefs.get(preference, true));
+  } catch (error) {
+    status.textContent = String(error);
+    selectedOnly.disabled = true;
+    libraries.disabled = true;
+    save.disabled = true;
+    return;
+  }
+
+  selectedOnly.checked = scope.mode === "selected";
+  libraries.disabled = !selectedOnly.checked;
+  const populate = (attempt: number): void => {
+    if (!libraries.isConnected) return;
+    let available: ReturnType<typeof collectionLibraryOptions>;
+    try {
+      available = collectionLibraryOptions(Zotero.Libraries.getAll());
+    } catch (error) {
+      if (attempt < 20) {
+        status.textContent = "Waiting for Zotero libraries…";
+        window.setTimeout(() => populate(attempt + 1), 250);
+      } else {
+        status.textContent = `Could not load Zotero libraries: ${String(error)}`;
+      }
+      return;
+    }
+    if (available.length === 0 && attempt < 20) {
+      status.textContent = "Waiting for Zotero libraries…";
+      window.setTimeout(() => populate(attempt + 1), 250);
+      return;
+    }
+    libraries.replaceChildren();
+    const availableKeys = new Set<string>();
+    for (const entry of available) {
+      availableKeys.add(entry.key);
+      const option = window.document.createElement("option");
+      option.value = entry.key;
+      option.textContent = entry.label;
+      option.selected = scope.libraries.includes(entry.key);
+      libraries.append(option);
+    }
+    for (const key of scope.libraries) {
+      if (availableKeys.has(key)) continue;
+      const option = window.document.createElement("option");
+      option.value = key;
+      option.textContent = `${key} (unavailable)`;
+      option.selected = true;
+      libraries.append(option);
+    }
+    status.textContent =
+      available.length === 0 ? "No Zotero libraries are available." : "";
+  };
+  populate(0);
+
+  const previousBinding = collectionScopeBindings.get(save);
+  if (previousBinding) {
+    previousBinding.selectedOnly.removeEventListener(
+      "change",
+      previousBinding.onChange,
+    );
+    save.removeEventListener("click", previousBinding.onClick);
+  }
+  const onChange = () => {
+    libraries.disabled = !selectedOnly.checked;
+  };
+  const onClick = () => {
+    const selected = (Array.from(libraries.options) as HTMLOptionElement[])
+      .filter((option) => option.selected)
+      .map((option) => option.value)
+      .sort();
+    if (selectedOnly.checked && selected.length === 0) {
+      status.textContent = getString(
+        "pref-collections-scope-empty" as FluentMessageId,
+      );
+      return;
+    }
+    const next = readCollectionNavigationScope({
+      schema: 1,
+      mode: selectedOnly.checked ? "selected" : "all",
+      libraries: selectedOnly.checked ? selected : [],
+    });
+    save.disabled = true;
+    status.textContent = "Refreshing collection navigation…";
+    try {
+      Zotero.Prefs.set(preference, JSON.stringify(next), true);
+    } catch (error) {
+      save.disabled = false;
+      status.textContent = String(error);
+      return;
+    }
+    void refreshCollectionNavigation()
+      .then((result) => {
+        status.textContent = getString(
+          "pref-collections-scope-saved" as FluentMessageId,
+          { args: result },
+        );
+      })
+      .catch((error) => {
+        status.textContent = String(error);
+      })
+      .finally(() => {
+        save.disabled = false;
+      });
+  };
+  selectedOnly.addEventListener("change", onChange);
+  save.addEventListener("click", onClick);
+  collectionScopeBindings.set(save, { selectedOnly, onChange, onClick });
 }
 
 function bindAutoEnrollmentPreferences(window: Window, root: string): void {

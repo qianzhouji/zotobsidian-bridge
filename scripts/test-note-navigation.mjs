@@ -144,11 +144,11 @@ assert.equal(navigationCalls.length, 1);
 assert.equal(navigationCalls[0].target, "Math/Bayes");
 assert.equal(navigationCalls[0].sourcePath, "Annotations/P02N01.md");
 assert.equal(navigationCalls[0].anchor, renderedLink);
-assert.equal(navigationStatus.textContent, "Opening linked note: Math/Bayes");
+assert.equal(navigationStatus.textContent, "");
 finishNavigation();
 await Promise.resolve();
 await Promise.resolve();
-assert.equal(navigationStatus.textContent, "Opened linked note: Math/Bayes");
+assert.equal(navigationStatus.textContent, "");
 disposePreviewNavigation();
 
 renderedLink.setAttribute("data-zob-note-link", "Math/Unavailable");

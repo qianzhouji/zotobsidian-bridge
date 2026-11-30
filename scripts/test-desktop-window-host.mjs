@@ -351,6 +351,7 @@ function makeWindow() {
 
 function makeGroup({
   child,
+  children,
   timers = new Map(),
   failures = [],
   closed = [],
@@ -360,6 +361,7 @@ function makeGroup({
 } = {}) {
   const owner = makeWindow();
   const groupRegistry = new DesktopCardWindowRegistry(2, 3);
+  const openWindows = children ? [...children] : child ? [child] : [];
   let timerSequence = 0;
   const group = new DesktopCardWindowGroup({
     owner,
@@ -374,9 +376,11 @@ function makeGroup({
     registry: groupRegistry,
     host: {
       open(options) {
-        if (child.location.href === "fixture:uninitialized")
-          child.location.href = options.url;
-        return child;
+        const next = openWindows.shift();
+        if (!next) throw new Error("No synthetic window remains.");
+        if (next.location.href === "fixture:uninitialized")
+          next.location.href = options.url;
+        return next;
       },
       ...hostMethods,
     },
@@ -593,6 +597,48 @@ assert.equal(
 );
 assert.equal(readyHarness.groupRegistry.countGroup(groupIdentity), 0);
 readyHarness.group.dispose();
+
+const frontWindows = [makeWindow(), makeWindow()];
+const frontHarness = makeGroup({ children: frontWindows });
+frontHarness.group.open("Mathematics/Bayes.md");
+frontHarness.group.open("Physics/Motion.md");
+for (const window of frontWindows) {
+  window.document
+    .getElementById("prototype")
+    .setAttribute("data-ready", "true");
+  window.dispatchEvent(new window.Event("desktop-card-ready"));
+}
+const frontWindowRects = frontWindows.map((window, index) => ({
+  left: 120 + index * 40,
+  top: 90 + index * 30,
+  width: 480,
+  height: 420,
+}));
+frontWindows.forEach((window, index) => {
+  window.screenX = frontWindowRects[index].left;
+  window.screenY = frontWindowRects[index].top;
+  window.outerWidth = frontWindowRects[index].width;
+  window.outerHeight = frontWindowRects[index].height;
+});
+frontHarness.group.bringAllToFront();
+assert.deepEqual(
+  frontWindows.map((window) => window.focusCount),
+  [1, 1],
+  "raising a card group focuses every currently open native card window",
+);
+assert.deepEqual(
+  frontWindows.map(({ screenX, screenY, outerWidth, outerHeight }) => ({
+    left: screenX,
+    top: screenY,
+    width: outerWidth,
+    height: outerHeight,
+  })),
+  frontWindowRects,
+  "raising a card group does not move or resize its windows",
+);
+frontHarness.group.closeAll();
+assert.equal(frontHarness.groupRegistry.countGroup(groupIdentity), 0);
+frontHarness.group.dispose();
 
 const pendingChild = makeWindow();
 const pendingHarness = makeGroup({ child: pendingChild });

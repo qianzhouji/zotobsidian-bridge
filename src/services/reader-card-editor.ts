@@ -10,8 +10,13 @@ export function createReaderCardMarkdownTextarea(
 }
 
 export function markReaderEditorAsTextEntry(root: HTMLElement): () => void {
-  // Zotero's Reader KeyboardManager runs on window capture and skips annotation
-  // deletion for targets inside .label-popup. Stopping propagation later is too late.
+  // Reader's FocusManager otherwise treats textarea arrows as view navigation.
+  // This marker makes its capture-phase text-entry guard recognize the editor.
   root.classList.add("label-popup");
-  return () => root.classList.remove("label-popup");
+  const editor = root.querySelector("textarea");
+  editor?.setAttribute("contenteditable", "true");
+  return () => {
+    root.classList.remove("label-popup");
+    editor?.removeAttribute("contenteditable");
+  };
 }

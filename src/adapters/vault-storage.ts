@@ -1,5 +1,10 @@
 import { readFrontmatterValue } from "../core/markdown.ts";
 import {
+  LITERATURE_LAYOUT_FILE,
+  readLiteratureLayoutMarker,
+  assertLiteratureWritePath,
+} from "../core/literature-layout.ts";
+import {
   MAX_IMAGE_RESOURCE_BYTES,
   sha256Bytes,
 } from "../core/image-resource.ts";
@@ -18,12 +23,14 @@ import {
   isValidCompanionVaultId,
   type CompanionImageMimeType,
 } from "./companion-protocol.ts";
+import { acquireMigrationWriterLease } from "./migration-writer-lease.ts";
 
 function normalize(path: string): string {
   return PathUtils.normalize(path);
 }
 
 let activeVaultWrites = 0;
+let vaultWritesPaused = false;
 const vaultWriteWaiters = new Set<() => void>();
 
 function currentWriterMode(): "direct" | "companion" {
@@ -44,14 +51,68 @@ function currentWriterMode(): "direct" | "companion" {
 }
 
 function trackVaultWrite<T>(operation: () => Promise<T>): Promise<T> {
+  if (vaultWritesPaused) {
+    return Promise.reject(
+      new Error(
+        "Vault writes are paused for a layout operation; retry after it completes.",
+      ),
+    );
+  }
   activeVaultWrites++;
-  return operation().finally(() => {
-    activeVaultWrites--;
-    if (activeVaultWrites === 0) {
-      for (const resolve of vaultWriteWaiters) resolve();
-      vaultWriteWaiters.clear();
+  return (async () => {
+    let releaseLease: (() => Promise<void>) | null = null;
+    try {
+      releaseLease = await acquireMigrationWriterLease();
+      return await operation();
+    } finally {
+      try {
+        await releaseLease?.();
+      } finally {
+        activeVaultWrites--;
+        if (activeVaultWrites === 0) {
+          for (const resolve of vaultWriteWaiters) resolve();
+          vaultWriteWaiters.clear();
+        }
+      }
     }
-  });
+  })();
+}
+
+/** Only gates this Zotero process; a cross-process migration lease is still required. */
+export async function withVaultWritesPaused<T>(
+  operation: () => Promise<T>,
+  options: { timeoutMs?: number } = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 15000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) {
+    throw new Error("Invalid Vault write-pause timeout.");
+  }
+  if (vaultWritesPaused)
+    throw new Error("A Vault write pause is already active.");
+  vaultWritesPaused = true;
+  try {
+    if (activeVaultWrites > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const complete = () => {
+          clearTimeout(timer);
+          vaultWriteWaiters.delete(complete);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          vaultWriteWaiters.delete(complete);
+          reject(
+            new Error(
+              "Timed out waiting for existing Vault writes; no layout operation began.",
+            ),
+          );
+        }, timeoutMs);
+        vaultWriteWaiters.add(complete);
+      });
+    }
+    return await operation();
+  } finally {
+    vaultWritesPaused = false;
+  }
 }
 
 export async function waitForVaultWrites(): Promise<void> {
@@ -88,6 +149,23 @@ function companionVaultId(): string {
     throw new Error("Enter the companion Vault ID shown in Obsidian settings.");
   }
   return vaultId;
+}
+
+async function assertActiveLiteratureWrite(
+  rootPath: string,
+  relativePath: string,
+): Promise<void> {
+  const outputFolder = companionOutputFolder();
+  const contents = await readVaultFile(
+    rootPath,
+    `${outputFolder}/${LITERATURE_LAYOUT_FILE}`,
+  );
+  if (contents === null) return;
+  const marker = readLiteratureLayoutMarker(JSON.parse(contents), {
+    outputFolder,
+    vaultId: companionVaultId(),
+  });
+  assertLiteratureWritePath(relativePath, marker);
 }
 
 function companionIdentity(contents: string): {
@@ -194,6 +272,15 @@ export async function ensureVaultDirectory(
   rootPath: string,
   relativePath: string,
 ): Promise<string> {
+  return trackVaultWrite(() =>
+    ensureVaultDirectoryWithinWrite(rootPath, relativePath),
+  );
+}
+
+async function ensureVaultDirectoryWithinWrite(
+  rootPath: string,
+  relativePath: string,
+): Promise<string> {
   const target = resolveVaultPath(rootPath, relativePath);
   await rejectSymlinkComponents(rootPath, relativePath);
   if (currentWriterMode() === "companion") return target;
@@ -255,6 +342,7 @@ export async function createExclusiveVaultFile(
   contents: string,
 ): Promise<void> {
   return trackVaultWrite(async () => {
+    await assertActiveLiteratureWrite(rootPath, relativePath);
     if (currentWriterMode() === "companion") {
       await submitCompanionCreate(rootPath, relativePath, contents);
       return;
@@ -264,7 +352,7 @@ export async function createExclusiveVaultFile(
     if (!parentPath)
       throw new Error("Could not resolve the card's parent directory.");
     const parentRelative = relativePath.split("/").slice(0, -1).join("/");
-    await ensureVaultDirectory(rootPath, parentRelative);
+    await ensureVaultDirectoryWithinWrite(rootPath, parentRelative);
     await rejectSymlinkComponents(rootPath, relativePath);
 
     const temporaryPath = PathUtils.join(
@@ -299,6 +387,8 @@ export async function moveVaultFile(
   sourceID: string,
 ): Promise<void> {
   return trackVaultWrite(async () => {
+    await assertActiveLiteratureWrite(rootPath, oldRelativePath);
+    await assertActiveLiteratureWrite(rootPath, newRelativePath);
     const oldPath = resolveVaultPath(rootPath, oldRelativePath);
     const newPath = resolveVaultPath(rootPath, newRelativePath);
     await rejectSymlinkComponents(rootPath, oldRelativePath);
@@ -339,7 +429,7 @@ export async function moveVaultFile(
     }
 
     const parentRelative = newRelativePath.split("/").slice(0, -1).join("/");
-    await ensureVaultDirectory(rootPath, parentRelative);
+    await ensureVaultDirectoryWithinWrite(rootPath, parentRelative);
     await rejectSymlinkComponents(rootPath, oldRelativePath);
     await rejectSymlinkComponents(rootPath, newRelativePath);
     if (!(await IOUtils.exists(oldPath))) {
@@ -370,6 +460,7 @@ export async function createExclusiveVaultBinary(
   },
 ): Promise<void> {
   return trackVaultWrite(async () => {
+    await assertActiveLiteratureWrite(rootPath, relativePath);
     const path = resolveVaultPath(rootPath, relativePath);
     await rejectSymlinkComponents(rootPath, relativePath);
     if (currentWriterMode() === "companion") {
@@ -395,7 +486,7 @@ export async function createExclusiveVaultBinary(
     }
 
     const parentRelative = relativePath.split("/").slice(0, -1).join("/");
-    await ensureVaultDirectory(rootPath, parentRelative);
+    await ensureVaultDirectoryWithinWrite(rootPath, parentRelative);
     await rejectSymlinkComponents(rootPath, relativePath);
     const temporaryPath = `${path}.zob-${crypto.randomUUID()}.tmp`;
     await IOUtils.write(temporaryPath, bytes, { mode: "create", flush: true });
@@ -425,6 +516,8 @@ export async function writeAtomicVaultFile(
   recoveryRelativePath: string,
 ): Promise<void> {
   return trackVaultWrite(async () => {
+    await assertActiveLiteratureWrite(rootPath, relativePath);
+    await assertActiveLiteratureWrite(rootPath, recoveryRelativePath);
     if (currentWriterMode() === "companion") {
       const path = resolveVaultPath(rootPath, relativePath);
       await rejectSymlinkComponents(rootPath, relativePath);
@@ -462,7 +555,7 @@ export async function writeAtomicVaultFile(
     const path = resolveVaultPath(rootPath, relativePath);
     const temporaryPath = `${path}.zob-${crypto.randomUUID()}.tmp`;
     const backupPath = resolveVaultPath(rootPath, recoveryRelativePath);
-    await ensureVaultDirectory(
+    await ensureVaultDirectoryWithinWrite(
       rootPath,
       recoveryRelativePath.split("/").slice(0, -1).join("/"),
     );

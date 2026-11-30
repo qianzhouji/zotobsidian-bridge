@@ -151,6 +151,22 @@ function readHiddenMetadata(markdown: string): Record<string, unknown> {
   return block ? decodeMetadata(block.payload) : {};
 }
 
+export function splitBridgeMetadata(body: string): {
+  body: string;
+  block: string;
+} {
+  const block = findHiddenMetadataBlock(body);
+  if (!block) return { body, block: "" };
+  decodeMetadata(block.payload);
+  let end = block.end;
+  if (body.startsWith("\r\n", end)) end += 2;
+  else if (body[end] === "\n") end++;
+  return {
+    body: body.slice(0, block.start) + body.slice(end),
+    block: body.slice(block.start, block.end),
+  };
+}
+
 /** Display-only masking preserves source offsets used by read-only anchors. */
 export function maskBridgeMetadata(body: string): string {
   try {

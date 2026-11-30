@@ -6,7 +6,6 @@ import {
 import { openMarkdownEditor } from "./services/markdown-editor.ts";
 import { checkpointEditorSessions } from "./services/editor-session.ts";
 import { recoverPendingCardDrafts } from "./services/pending-card-handoff.ts";
-import { importNativeNote } from "./services/native-note-card.ts";
 import { bindBridgePreferences } from "./services/preferences.ts";
 import {
   initializeAutoEnrollment,
@@ -16,6 +15,7 @@ import {
   acknowledgeCompanionResponses,
   CompanionPendingError,
 } from "./adapters/companion-queue.ts";
+import { acquireMigrationWriterLease } from "./adapters/migration-writer-lease.ts";
 import { showPendingCompanionRequest } from "./services/companion-pending-window.ts";
 import { initLocale } from "./utils/locale.ts";
 import {
@@ -33,17 +33,26 @@ import {
 } from "./services/sync-queue.ts";
 import { shutdownDesktopEdgeOverlayRuntimes } from "./services/desktop-edge-overlay-runtime.ts";
 import { clearKnowledgeNoteMemoryCache } from "./core/note-query-cache.ts";
+import { runWhenElementMounted } from "./utils/run-when-element-mounted.ts";
+import {
+  reconcileCollectionNavigation,
+  notifyCollectionNavigationItemChange,
+  stopCollectionNavigationNotifications,
+  waitForCollectionNavigation,
+} from "./services/collection-navigation.ts";
 
 let listenersRegistered = false;
 let notifierObserverID: string | null = null;
 let companionResponseTimer: ReturnType<typeof setInterval> | null = null;
 let readerAdapterTimer: ReturnType<typeof setInterval> | null = null;
 let pendingDraftRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+let collectionRecoveryTimer: ReturnType<typeof setInterval> | null = null;
 let companionRecoveryRunning = false;
 let preferencesPaneID: string | null = null;
-let nativeNoteMenuID: string | null = null;
 let readerModeObserver: symbol | null = null;
 const noteCachePreferenceObservers: symbol[] = [];
+const pendingPreferenceWindows = new WeakSet<Window>();
+const boundPreferenceControls = new WeakSet<Element>();
 
 function onReaderModePreferenceChanged(): void {
   refreshReaderPopupPrototypes();
@@ -59,7 +68,9 @@ async function reconcileCompanionResponses(): Promise<void> {
   }
   if (companionRecoveryRunning) return;
   companionRecoveryRunning = true;
+  let releaseLease: (() => Promise<void>) | undefined;
   try {
+    releaseLease = await acquireMigrationWriterLease();
     await acknowledgeCompanionResponses(async (sourceIDs) => {
       await Promise.all(
         sourceIDs.map((sourceID) =>
@@ -73,6 +84,11 @@ async function reconcileCompanionResponses(): Promise<void> {
       `[Zotero Obsidian Bridge] Companion recovery: ${String(error)}`,
     );
   } finally {
+    await releaseLease?.().catch((error) =>
+      Zotero.debug(
+        `[Zotero Obsidian Bridge] Companion response lease: ${String(error)}`,
+      ),
+    );
     companionRecoveryRunning = false;
   }
 }
@@ -90,9 +106,7 @@ function reportError(error: unknown): void {
 }
 
 function addPopupButton(
-  event: _ZoteroTypes.Reader.EventParams<
-    "renderTextSelectionPopup" | "renderSidebarAnnotationHeader"
-  >,
+  event: _ZoteroTypes.Reader.EventParams<"renderSidebarAnnotationHeader">,
 ): void {
   const button = event.doc.createElement("button");
   button.type = "button";
@@ -158,12 +172,6 @@ function onAnnotationContextMenu(
   });
 }
 
-function onTextSelectionPopup(
-  event: _ZoteroTypes.Reader.EventParams<"renderTextSelectionPopup">,
-): void {
-  addPopupButton(event);
-}
-
 function onSidebarAnnotationHeader(
   event: _ZoteroTypes.Reader.EventParams<"renderSidebarAnnotationHeader">,
 ): void {
@@ -181,41 +189,23 @@ function onReaderToolbar(
 
 function onPrefsEvent(type: string, data: { window: Window }): void {
   if (type !== "load") return;
-
-  bindBridgePreferences(data.window);
-}
-
-function registerNativeNoteMenu(): void {
-  const selectedNotes = (
-    context: _ZoteroTypes.MenuManager.LibraryMenuContext,
-  ) => {
-    const contextItems = context.items ?? [];
-    const items = contextItems.length
-      ? contextItems
-      : Zotero.getActiveZoteroPane().getSelectedItems();
-    return items.filter((item) => item.isNote());
+  const window = data.window;
+  const bind = () => {
+    pendingPreferenceWindows.delete(window);
+    const scopeControl = window.document.getElementById(
+      "zotero-prefpane-zoteroobsidianbridge-ready",
+    );
+    if (!scopeControl || boundPreferenceControls.has(scopeControl)) return;
+    bindBridgePreferences(window);
+    boundPreferenceControls.add(scopeControl);
   };
-  nativeNoteMenuID =
-    Zotero.MenuManager.registerMenu({
-      menuID: "zotero-obsidian-bridge-native-note",
-      pluginID: addon.data.config.addonID,
-      target: "main/library/item",
-      menus: [
-        {
-          menuType: "menuitem",
-          l10nID: "zoteroobsidianbridge-import-native-note",
-          onShowing: (_event, context) => {
-            context.setVisible(selectedNotes(context).length > 0);
-          },
-          onCommand: (_event, context) => {
-            const notes = selectedNotes(context);
-            void Promise.all(
-              notes.map((note) => importNativeNote(note).catch(reportError)),
-            );
-          },
-        },
-      ],
-    }) || null;
+  if (pendingPreferenceWindows.has(window)) return;
+  pendingPreferenceWindows.add(window);
+  runWhenElementMounted(
+    window,
+    "zotero-prefpane-zoteroobsidianbridge-ready",
+    bind,
+  );
 }
 
 async function onStartup(): Promise<void> {
@@ -233,7 +223,6 @@ async function onStartup(): Promise<void> {
     id: "zotero-obsidian-bridge",
     label: "Zotero Obsidian Bridge",
   });
-  registerNativeNoteMenu();
   await startSyncQueue();
   await initializeAutoEnrollment();
   if (pendingDraftRecoveryTimer !== null)
@@ -247,25 +236,40 @@ async function onStartup(): Promise<void> {
     void reconcileCompanionResponses();
   }, 1000);
   void reconcileCompanionResponses();
+  if (collectionRecoveryTimer !== null) clearInterval(collectionRecoveryTimer);
+  collectionRecoveryTimer = setInterval(() => {
+    void reconcileCollectionNavigation().catch((error) =>
+      Zotero.debug(
+        `[Zotero Obsidian Bridge] Collection recovery remains pending: ${String(error)}`,
+      ),
+    );
+  }, 5000);
   notifierObserverID = Zotero.Notifier.registerObserver(
     {
       notify: (event, type, ids, extraData) => {
-        handleNotifierEvent(event, type, ids, extraData);
-        handleAutoEnrollmentNotifierEvent(event, type, ids);
+        void notifyCollectionNavigationItemChange(
+          event,
+          type,
+          ids,
+          extraData,
+        ).catch((error) =>
+          Zotero.debug(
+            `[Zotero Obsidian Bridge] Collection notification failed: ${String(error)}`,
+          ),
+        );
+        if (type === "item" || type === "trash") {
+          handleNotifierEvent(event, type, ids, extraData);
+          handleAutoEnrollmentNotifierEvent(event, type, ids);
+        }
       },
     },
-    ["item", "trash"],
+    ["item", "trash", "collection", "collection-item"],
     addon.data.config.addonID,
     50,
   );
   Zotero.Reader.registerEventListener(
     "createAnnotationContextMenu",
     onAnnotationContextMenu,
-    addon.data.config.addonID,
-  );
-  Zotero.Reader.registerEventListener(
-    "renderTextSelectionPopup",
-    onTextSelectionPopup,
     addon.data.config.addonID,
   );
   Zotero.Reader.registerEventListener(
@@ -302,10 +306,12 @@ async function onStartup(): Promise<void> {
 }
 
 async function onShutdown(): Promise<void> {
-  if (nativeNoteMenuID) {
-    Zotero.MenuManager.unregisterMenu(nativeNoteMenuID);
-    nativeNoteMenuID = null;
+  if (collectionRecoveryTimer !== null) {
+    clearInterval(collectionRecoveryTimer);
+    collectionRecoveryTimer = null;
   }
+  stopCollectionNavigationNotifications();
+  await waitForCollectionNavigation();
   if (preferencesPaneID) {
     Zotero.PreferencePanes.unregister(preferencesPaneID);
     preferencesPaneID = null;
@@ -352,10 +358,6 @@ async function onShutdown(): Promise<void> {
     Zotero.Reader.unregisterEventListener(
       "createAnnotationContextMenu",
       onAnnotationContextMenu,
-    );
-    Zotero.Reader.unregisterEventListener(
-      "renderTextSelectionPopup",
-      onTextSelectionPopup,
     );
     Zotero.Reader.unregisterEventListener(
       "renderSidebarAnnotationHeader",

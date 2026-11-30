@@ -7,6 +7,26 @@ release.
 
 ## Current Status
 
+**Latest workstream: L0–L9 literature organization and migration.** The L0–L7
+implementation and automated regression set now cover separated literature
+storage, category navigation, selectable Zotero-library scope, guarded
+incremental refresh, moved category-page path registration, and journaled
+legacy migration with cross-process writer quiescence, external backups,
+restart recovery, and conflict-safe rollback. A reproducible synthetic
+new/legacy Vault fixture is available via `npm run fixture:library-layout`.
+The execution report records a bounded migration in the primary Vault and
+installation of an earlier L-series candidate. Full L-series desktop
+acceptance, a fresh isolated legacy-migration drill, the 100/1000/5000-item
+performance matrix, and a final candidate freeze are still **NOT RUN** for
+this working-tree snapshot. See
+[`docs/library-layout-execution-report.md`](docs/library-layout-execution-report.md)
+and the L0–L9 section of
+[`docs/bridge-mode-roadmap.md`](docs/bridge-mode-roadmap.md).
+
+The dated R/B/C entries below are retained as earlier progress snapshots; use
+their linked execution reports for the evidence and limits recorded at those
+dates.
+
 C-series update (2026-11-07): C3-C4 implementation and most isolated-host
 checks are complete. Real expanded-editor candidate paging and canonical
 wikilink insertion passed; automated tests verify that note searches remain

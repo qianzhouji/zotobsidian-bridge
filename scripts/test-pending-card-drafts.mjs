@@ -25,10 +25,19 @@ let failWrite = false;
 let writeCount = 0;
 let writeDelayMs = 0;
 let nextWriteGate = null;
+const preferenceValues = new Map();
 globalThis.Zotero = { DataDirectory: { dir: root } };
+globalThis.Services = {
+  appinfo: { processID: process.pid },
+  env: { get: () => "pending-card-test" },
+};
 globalThis.Zotero.Prefs = {
   get(key) {
-    return key.endsWith(".vaultPath") ? path.join(root, "test-vault") : null;
+    if (key.endsWith(".vaultPath")) return path.join(root, "test-vault");
+    return preferenceValues.get(key) ?? null;
+  },
+  set(key, value) {
+    preferenceValues.set(key, value);
   },
 };
 globalThis.Zotero.debug = () => {};
@@ -276,6 +285,11 @@ try {
     readFrontmatterValue(previewMarkdown, "bridge_card_id"),
     "00000000-0000-4000-8000-000000000010",
   );
+  assert.ok(
+    previewMarkdown.indexOf("<!-- zotero-obsidian-bridge:source:start -->") <
+      previewMarkdown.indexOf("## My notes"),
+    "pending cards place the source section before My notes",
+  );
   assert.deepEqual(readUserNoteContent(previewMarkdown), {
     title: "Working title",
     markdown: "Draft before ACK",
@@ -420,6 +434,8 @@ try {
   let retries = 0;
   let expandedOpenCalls = 0;
   let onExpandedClose;
+  await storage.writePendingCardDraft(makeDraft(" \n\t"));
+  await storage.flushPendingCardDraft(vaultPath, sourceID);
   const firstCard = await ui.mountPendingReaderCardPopup(
     document,
     annotation,
@@ -439,6 +455,23 @@ try {
   document.body.append(firstCard.element);
   assert.match(firstCard.element.textContent, /status-creating/);
   const editor = firstCard.element.querySelector("textarea");
+  const modeButtons = firstCard.element.querySelectorAll(
+    ".zob-reader-card-modes > button",
+  );
+  const zoomControls = firstCard.element.querySelector(
+    ".zob-reader-card-preview-zoom",
+  );
+  assert.equal(modeButtons[0].getAttribute("aria-pressed"), "true");
+  assert.equal(
+    editor.parentElement.hidden,
+    false,
+    "a blank restored draft starts in edit mode",
+  );
+  assert.equal(
+    zoomControls.hidden,
+    true,
+    "zoom controls are hidden in edit mode",
+  );
   const expandButton = firstCard.element.querySelector(
     '[data-action="expand"]',
   );
@@ -476,16 +509,39 @@ try {
     /status-creating-draft/,
   );
   assert.equal(
-    (await storage.readPendingCardDraft(vaultPath, sourceID)).content.markdown,
+    (await afterRestart.readPendingCardDraft(vaultPath, sourceID)).content
+      .markdown,
     "**Typed before ACK**",
   );
-  firstCard.element
-    .querySelectorAll(".zob-reader-card-modes button")[1]
-    .click();
+  modeButtons[1].click();
   await delay(0);
+  assert.equal(
+    editor.parentElement.hidden,
+    true,
+    "preview mode hides the editor",
+  );
+  assert.equal(
+    zoomControls.hidden,
+    false,
+    "zoom controls appear in preview mode",
+  );
   assert.match(
     firstCard.element.querySelector(".zob-reader-card-preview").innerHTML,
     /Typed before ACK/,
+  );
+  const zoomIn = zoomControls.querySelector('[data-direction="1"]');
+  zoomIn.click();
+  assert.equal(
+    preferenceValues.get(
+      "extensions.zotero.zoteroobsidianbridge.readerPreviewFontPercent",
+    ),
+    110,
+  );
+  assert.equal(
+    (await afterRestart.readPendingCardDraft(vaultPath, sourceID)).content
+      .markdown,
+    "**Typed before ACK**",
+    "changing preview size does not alter the pending Markdown draft",
   );
   failWrite = true;
   editor.dispatchEvent(new document.defaultView.Event("input"));
@@ -515,6 +571,19 @@ try {
     reopened.element.querySelector("textarea").value,
     "**Typed before ACK**",
   );
+  assert.equal(
+    reopened.element.querySelector("textarea").parentElement.hidden,
+    true,
+    "a non-empty restored draft opens in preview mode",
+  );
+  assert.match(
+    reopened.element.querySelector(".zob-reader-card-preview").innerHTML,
+    /Typed before ACK/,
+    "the restored preview is rendered before the pending card is exposed",
+  );
+  reopened.element
+    .querySelectorAll(".zob-reader-card-modes > button")[0]
+    .click();
   reopened.element.querySelector("textarea").value =
     "Draft survives closing the pending Reader popup";
   reopened.element
@@ -577,6 +646,143 @@ try {
     relativePath,
     absolutePath,
   };
+  const makeAckFixture = async (key, markdown) => {
+    const ackSourceID = `user:0/annotation/${key}`;
+    const ackCardID = randomUUID();
+    const ackRelativePath = `Papers/Fixture/Annotations/${key}.md`;
+    const ackAbsolutePath = path.join(vaultPath, ackRelativePath);
+    await mkdir(path.dirname(ackAbsolutePath), { recursive: true });
+    await writeFile(
+      ackAbsolutePath,
+      createMarkdownWithHiddenMetadata(
+        { paper_title: "Fixture" },
+        { bridge_card_id: ackCardID, bridge_source_id: ackSourceID },
+        "## My notes\n\n<!-- zotero-obsidian-bridge:source:start -->\nQuote\n<!-- zotero-obsidian-bridge:source:end -->\n",
+      ),
+    );
+    await storage.writePendingCardDraft({
+      ...makeDraft(markdown),
+      sourceID: ackSourceID,
+    });
+    await storage.flushPendingCardDraft(vaultPath, ackSourceID);
+    return {
+      sourceID: ackSourceID,
+      annotation: { ...annotation, key },
+      reference: {
+        cardID: ackCardID,
+        sourceID: ackSourceID,
+        vaultPath,
+        relativePath: ackRelativePath,
+        absolutePath: ackAbsolutePath,
+      },
+    };
+  };
+  const previewAck = await makeAckFixture("ACKPREVIEW", "Preview before ACK");
+  let previewHandoff;
+  const previewPending = await ui.mountPendingReaderCardPopup(
+    document,
+    previewAck.annotation,
+    previewAck.sourceID,
+    () => {},
+    async () => {
+      throw new Error("The expanded editor is not used in this test.");
+    },
+    async (_document, _annotation, _reference, _content, options) => {
+      previewHandoff = options;
+      return {
+        element: document.createElement("section"),
+        prepareForModeChange: async () => "clean",
+        cancelModeChange() {},
+        dispose() {},
+      };
+    },
+  );
+  const previewAckContent = previewPending.element.querySelector(
+    ".zob-reader-card-preview",
+  );
+  previewAckContent.scrollTop = 47;
+  assert.equal(
+    previewPending.element
+      .querySelectorAll(".zob-reader-card-modes > button")[1]
+      .getAttribute("aria-pressed"),
+    "true",
+  );
+  const mountedPreviewAck = await previewPending.complete(previewAck.reference);
+  assert.equal(previewHandoff.initialMode, "preview");
+  assert.equal(previewHandoff.previewScrollTop, 47);
+  assert.equal(previewHandoff.focusEditor, false);
+  assert.equal(
+    await afterRestart.readPendingCardDraft(vaultPath, previewAck.sourceID),
+    null,
+    "the staged pending draft is cleared only after the replacement popup mounts",
+  );
+  mountedPreviewAck.dispose();
+  previewPending.dispose();
+
+  const editAck = await makeAckFixture("ACKEDIT", "Edit before ACK");
+  let editHandoff;
+  const editPending = await ui.mountPendingReaderCardPopup(
+    document,
+    editAck.annotation,
+    editAck.sourceID,
+    () => {},
+    async () => {
+      throw new Error("The expanded editor is not used in this test.");
+    },
+    async (_document, _annotation, _reference, _content, options) => {
+      editHandoff = options;
+      return {
+        element: document.createElement("section"),
+        prepareForModeChange: async () => "clean",
+        cancelModeChange() {},
+        dispose() {},
+      };
+    },
+  );
+  const editButtons = editPending.element.querySelectorAll(
+    ".zob-reader-card-modes > button",
+  );
+  editButtons[0].click();
+  const editAckTextarea = editPending.element.querySelector("textarea");
+  editAckTextarea.value = "Edit before ACK, latest";
+  Object.defineProperties(editAckTextarea, {
+    selectionStart: { configurable: true, value: 5 },
+    selectionEnd: { configurable: true, value: 11 },
+    selectionDirection: { configurable: true, value: "forward" },
+  });
+  Object.defineProperty(document, "activeElement", {
+    configurable: true,
+    get: () => editAckTextarea,
+  });
+  let signalAckWriteStarted;
+  let releaseAckWrite;
+  const delayedWriteStarted = new Promise((resolve) => {
+    signalAckWriteStarted = resolve;
+  });
+  const delayedWrite = new Promise((resolve) => {
+    releaseAckWrite = resolve;
+  });
+  nextWriteGate = { started: signalAckWriteStarted, promise: delayedWrite };
+  editAckTextarea.dispatchEvent(
+    new document.defaultView.Event("input", { bubbles: true }),
+  );
+  await delayedWriteStarted;
+  const editHandoffPromise = editPending.complete(editAck.reference);
+  assert.equal(editAckTextarea.readOnly, true);
+  assert.equal(editButtons[0].disabled, true);
+  assert.equal(editButtons[1].disabled, true);
+  releaseAckWrite();
+  const mountedEditAck = await editHandoffPromise;
+  assert.equal(editHandoff.initialMode, "edit");
+  assert.equal(editHandoff.focusEditor, true);
+  assert.deepEqual(editHandoff.editorSelection, {
+    start: 5,
+    end: 11,
+    direction: "forward",
+  });
+  mountedEditAck.dispose();
+  editPending.dispose();
+
   const handoffBundle = await build({
     entryPoints: ["src/services/pending-card-handoff.ts"],
     bundle: true,

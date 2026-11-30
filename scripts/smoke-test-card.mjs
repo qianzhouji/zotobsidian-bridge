@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
@@ -283,6 +284,10 @@ globalThis.PathUtils = {
   ...pathUtils,
   isAbsolute: path.isAbsolute,
 };
+globalThis.Services = {
+  appinfo: { processID: process.pid },
+  env: { get: (name) => (name === "HOSTNAME" ? os.hostname() : null) },
+};
 globalThis.IOUtils = {
   async makeDirectory(directory, options = {}) {
     await fs.mkdir(directory, { recursive: options.createAncestors });
@@ -506,6 +511,12 @@ const initialCard = card;
 const paperNote = await fs.readFile(paperPath, "utf8");
 assert.equal(readFrontmatterValue(card, "bridge_schema"), 1);
 assert.equal(readFrontmatterValue(card, "zotero_library"), "user:0");
+assert.ok(
+  parseMarkdownFrontmatter(card).body.indexOf(
+    "<!-- zotero-obsidian-bridge:source:start -->",
+  ) < parseMarkdownFrontmatter(card).body.indexOf("## My notes"),
+  "new annotation cards place the source section before My notes",
+);
 assert.equal(
   readFrontmatterValue(card, "zotero_annotation_key"),
   annotationKey,
@@ -942,12 +953,7 @@ registerSyncRecord("ANNBATCH", 1, 220, {
 });
 
 function userNotes(markdown) {
-  const body = parseMarkdownFrontmatter(markdown).body;
-  const notesStart = body.indexOf("## My notes");
-  const sourceStart = body.indexOf(
-    "<!-- zotero-obsidian-bridge:source:start -->",
-  );
-  return body.slice(notesStart, sourceStart >= 0 ? sourceStart : body.length);
+  return readUserNoteContent(markdown).markdown;
 }
 
 let syncCard = await fs.readFile(movedPath, "utf8");
@@ -1199,6 +1205,52 @@ const editorCard = await fs.readFile(resumedCardPath, "utf8");
 const editorCardID = readFrontmatterValue(editorCard, "bridge_card_id");
 const editorSourceBefore = readSourceMarkdown(editorCard);
 const editorBaseline = readUserNoteContent(editorCard);
+const appendedObsidianNote =
+  "## External Obsidian note\n\nKeep this $x^2$ and [[Bayes]] exactly once.\n";
+const tailEditedCard = `${editorCard}\n${appendedObsidianNote}`;
+await fs.writeFile(resumedCardPath, tailEditedCard, "utf8");
+const appendedBaseline = readUserNoteContent(tailEditedCard);
+assert.ok(appendedBaseline.markdown.endsWith(appendedObsidianNote));
+await assert.rejects(
+  updateCardUserContent(
+    vaultPath,
+    path.relative(vaultPath, resumedCardPath),
+    editorCardID,
+    editorBaseline,
+    {
+      title: "Stale empty view",
+      markdown: "Must not overwrite the Obsidian tail.",
+    },
+  ),
+  (error) => error instanceof UserContentConflictError,
+);
+assert.equal(await fs.readFile(resumedCardPath, "utf8"), tailEditedCard);
+await updateCardSourceContent(
+  vaultPath,
+  path.relative(vaultPath, resumedCardPath),
+  editorCardID,
+  { bridge_source_status: "available" },
+  `<!-- zotero-obsidian-bridge:source:start -->\n${editorSourceBefore}\n<!-- zotero-obsidian-bridge:source:end -->\n`,
+);
+const tailRefreshedCard = await fs.readFile(resumedCardPath, "utf8");
+assert.deepEqual(readUserNoteContent(tailRefreshedCard), appendedBaseline);
+assert.equal(tailRefreshedCard.split(appendedObsidianNote).length - 1, 1);
+const tailZoteroEdit = {
+  title: "",
+  markdown: `${appendedBaseline.markdown}\nEdited in Zotero.\n`,
+};
+await updateCardUserContent(
+  vaultPath,
+  path.relative(vaultPath, resumedCardPath),
+  editorCardID,
+  appendedBaseline,
+  tailZoteroEdit,
+);
+const tailSavedCard = await fs.readFile(resumedCardPath, "utf8");
+assert.deepEqual(readUserNoteContent(tailSavedCard), tailZoteroEdit);
+assert.equal(tailSavedCard.split(appendedObsidianNote).length - 1, 1);
+assert.equal(readSourceMarkdown(tailSavedCard), editorSourceBefore);
+await fs.writeFile(resumedCardPath, editorCard, "utf8");
 const zoteroEdit = {
   title: "Training observation",
   markdown: "A note with $\\alpha + \\beta$ and a list:\n\n- one\n- two\n",
@@ -2188,6 +2240,264 @@ if (process.env.R6_STRESS === "1") {
     `${JSON.stringify(r6Results, null, 2)}\n`,
   );
   process.stdout.write(`${JSON.stringify(r6Results, null, 2)}\n`);
+}
+
+const { createExclusiveVaultFile, withVaultWritesPaused } =
+  await import("../src/adapters/vault-storage.ts");
+let startPauseWrite;
+let releasePauseWrite;
+const pauseWriteStarted = new Promise((resolve) => {
+  startPauseWrite = resolve;
+});
+const pauseWriteWait = new Promise((resolve) => {
+  releasePauseWrite = resolve;
+});
+gatedCardWrite = {
+  marker: "WRITE-PAUSE-FIXTURE",
+  started: startPauseWrite,
+  wait: pauseWriteWait,
+};
+const activePauseWrite = createExclusiveVaultFile(
+  vaultPath,
+  "Zotero Literature/Write pause/first.md",
+  "WRITE-PAUSE-FIXTURE",
+);
+await withTimeout(
+  pauseWriteStarted,
+  5000,
+  "Timed out waiting for write-pause fixture",
+);
+let migrationEntered;
+let releaseMigration;
+const migrationStarted = new Promise((resolve) => {
+  migrationEntered = resolve;
+});
+const migrationWait = new Promise((resolve) => {
+  releaseMigration = resolve;
+});
+const pausedOperation = withVaultWritesPaused(async () => {
+  migrationEntered();
+  await migrationWait;
+});
+await assert.rejects(
+  createExclusiveVaultFile(
+    vaultPath,
+    "Zotero Literature/Write pause/blocked.md",
+    "blocked",
+  ),
+  /paused/,
+);
+await assert.rejects(
+  ensureVaultDirectory(
+    vaultPath,
+    "Zotero Literature/Write pause/blocked-folder",
+  ),
+  /paused/,
+);
+await assert.rejects(
+  withVaultWritesPaused(async () => {}),
+  /already active/,
+);
+releasePauseWrite();
+await activePauseWrite;
+await withTimeout(
+  migrationStarted,
+  5000,
+  "Timed out waiting for paused operation",
+);
+await assert.rejects(
+  createExclusiveVaultFile(
+    vaultPath,
+    "Zotero Literature/Write pause/still-blocked.md",
+    "blocked",
+  ),
+  /paused/,
+);
+releaseMigration();
+await pausedOperation;
+await createExclusiveVaultFile(
+  vaultPath,
+  "Zotero Literature/Write pause/resumed.md",
+  "resumed",
+);
+await assert.rejects(
+  withVaultWritesPaused(async () => {
+    throw new Error("migration failure");
+  }),
+  /migration failure/,
+);
+await createExclusiveVaultFile(
+  vaultPath,
+  "Zotero Literature/Write pause/after-error.md",
+  "resumed",
+);
+
+let startTimeoutWrite;
+let releaseTimeoutWrite;
+const timeoutWriteStarted = new Promise((resolve) => {
+  startTimeoutWrite = resolve;
+});
+const timeoutWriteWait = new Promise((resolve) => {
+  releaseTimeoutWrite = resolve;
+});
+gatedCardWrite = {
+  marker: "WRITE-PAUSE-TIMEOUT",
+  started: startTimeoutWrite,
+  wait: timeoutWriteWait,
+};
+const timeoutWrite = createExclusiveVaultFile(
+  vaultPath,
+  "Zotero Literature/Write pause/timeout.md",
+  "WRITE-PAUSE-TIMEOUT",
+);
+await withTimeout(
+  timeoutWriteStarted,
+  5000,
+  "Timed out waiting for timeout fixture",
+);
+let timedOutOperationRan = false;
+await assert.rejects(
+  withVaultWritesPaused(
+    async () => {
+      timedOutOperationRan = true;
+    },
+    { timeoutMs: 10 },
+  ),
+  /Timed out/,
+);
+assert.equal(timedOutOperationRan, false);
+await createExclusiveVaultFile(
+  vaultPath,
+  "Zotero Literature/Write pause/after-timeout.md",
+  "resumed",
+);
+releaseTimeoutWrite();
+await timeoutWrite;
+
+const separatedRoot = await fs.mkdtemp(
+  path.join(projectRoot, ".scaffold/layout-smoke-"),
+);
+const savedPreferences = new Map(prefs);
+const savedDataDirectory = globalThis.Zotero.DataDirectory.dir;
+const savedPaperTitle = currentPaperTitle;
+const savedSyncMode = syncMode;
+try {
+  await stopSyncQueue();
+  await waitForVaultWrites();
+  const separatedVault = path.join(separatedRoot, "vault");
+  const separatedData = path.join(separatedRoot, "data");
+  await fs.mkdir(path.join(separatedVault, ".obsidian"), { recursive: true });
+  await fs.mkdir(path.join(separatedVault, "Zotero Literature"), {
+    recursive: true,
+  });
+  await fs.mkdir(separatedData, { recursive: true });
+  const pairedVaultId = "a6fbaf65-5dcd-4374-9ba1-93a4f1c7d2f9";
+  prefs.set("extensions.zotero.zoteroobsidianbridge.vaultPath", separatedVault);
+  prefs.set("extensions.zotero.zoteroobsidianbridge.writerMode", "direct");
+  prefs.set(
+    "extensions.zotero.zoteroobsidianbridge.companionVaultId",
+    pairedVaultId,
+  );
+  globalThis.Zotero.DataDirectory.dir = separatedData;
+  syncMode = false;
+  await fs.writeFile(
+    path.join(
+      separatedVault,
+      "Zotero Literature",
+      ".bridge-literature-layout.json",
+    ),
+    JSON.stringify({
+      schema: 1,
+      layout: "separated",
+      vaultId: pairedVaultId,
+      outputFolder: "Zotero Literature",
+      generation: 1,
+    }),
+  );
+  currentPaperTitle = "Separated initial title";
+  await importNativeNote({ ...nativeNote, key: "LAYOUTNOTE1" });
+  const separatedIndexPath = path.join(
+    separatedData,
+    "storage",
+    "zotero-obsidian-bridge",
+    "cards.json",
+  );
+  let separatedIndex = await readCardIndex(separatedIndexPath);
+  const noteDirectory =
+    separatedIndex.cards["user:0/note/LAYOUTNOTE1"].relativePath.split(
+      "/Notes/",
+    )[0];
+  assert.ok(noteDirectory.startsWith("Zotero Literature/文献/"));
+  currentPaperTitle = "Separated renamed title";
+  await createCardFromAnnotation({}, { key: "LAYOUTANN1", libraryID: 1 });
+  separatedIndex = await readCardIndex(separatedIndexPath);
+  assert.ok(
+    separatedIndex.cards[
+      "user:0/annotation/LAYOUTANN1"
+    ].relativePath.startsWith(`${noteDirectory}/Annotations/`),
+  );
+  const movedDirectory = "Zotero Literature/文献/手动分组/Moved paper";
+  await fs.mkdir(path.dirname(path.join(separatedVault, movedDirectory)), {
+    recursive: true,
+  });
+  await fs.rename(
+    path.join(separatedVault, noteDirectory),
+    path.join(separatedVault, movedDirectory),
+  );
+  await createCardFromAnnotation({}, { key: "LAYOUTANN2", libraryID: 1 });
+  separatedIndex = await readCardIndex(separatedIndexPath);
+  assert.equal(
+    separatedIndex.cards["user:0/annotation/LAYOUTANN2"].relativePath,
+    `${movedDirectory}/Annotations/P03N02.md`,
+  );
+  await fs.rename(
+    path.join(separatedVault, movedDirectory, "Paper.md"),
+    path.join(separatedVault, movedDirectory, "Custom Paper.md"),
+  );
+  await createCardFromAnnotation({}, { key: "LAYOUTANN3", libraryID: 1 });
+  assert.equal(
+    await exists(path.join(separatedVault, movedDirectory, "Paper.md")),
+    false,
+  );
+  await importNativeNote({ ...nativeNote, key: "LAYOUTNOTE2" });
+  await importNativeNote({ ...standaloneNativeNote, key: "LAYOUTSTANDALONE" });
+  separatedIndex = await readCardIndex(separatedIndexPath);
+  assert.ok(
+    separatedIndex.cards["user:0/note/LAYOUTNOTE2"].relativePath.startsWith(
+      `${movedDirectory}/Notes/`,
+    ),
+  );
+  assert.ok(
+    separatedIndex.cards[
+      "user:0/note/LAYOUTSTANDALONE"
+    ].relativePath.startsWith("Zotero Literature/文献/Standalone Notes"),
+  );
+  const { createExclusiveVaultFile } =
+    await import("../src/adapters/vault-storage.ts");
+  await assert.rejects(
+    createExclusiveVaultFile(
+      separatedVault,
+      "Zotero Literature/Legacy/late.md",
+      "should not be written",
+    ),
+    /literature directory/,
+  );
+  assert.equal(
+    await exists(path.join(separatedVault, "Zotero Literature", "Legacy")),
+    false,
+  );
+  await fs.unlink(path.join(separatedVault, movedDirectory, "Custom Paper.md"));
+  await assert.rejects(
+    createCardFromAnnotation({}, { key: "LAYOUTANNMISSING", libraryID: 1 }),
+    /paper note is missing/,
+  );
+} finally {
+  prefs.clear();
+  for (const [key, value] of savedPreferences) prefs.set(key, value);
+  globalThis.Zotero.DataDirectory.dir = savedDataDirectory;
+  currentPaperTitle = savedPaperTitle;
+  syncMode = savedSyncMode;
+  await fs.rm(separatedRoot, { recursive: true, force: true });
 }
 
 process.stdout.write(
